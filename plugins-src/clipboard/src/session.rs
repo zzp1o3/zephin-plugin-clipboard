@@ -63,7 +63,11 @@ pub enum WorkerCmd {
     },
 }
 
-pub fn start_worker(settings: Arc<Mutex<Settings>>, data_dir: PathBuf) -> Result<WorkerHandle, String> {
+pub fn start_worker(
+    settings: Arc<Mutex<Settings>>,
+    data_dir: PathBuf,
+    shared_dir: PathBuf,
+) -> Result<WorkerHandle, String> {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<()>();
     let (log_tx, log_rx) = std::sync::mpsc::channel();
@@ -79,7 +83,16 @@ pub fn start_worker(settings: Arc<Mutex<Settings>>, data_dir: PathBuf) -> Result
     let join = std::thread::Builder::new()
         .name("clipboard-worker".into())
         .spawn(move || {
-            run_loop(worker_settings, data_dir, cmd_rx, event_rx, log_tx, gate, worker_shared);
+            run_loop(
+                worker_settings,
+                data_dir,
+                shared_dir,
+                cmd_rx,
+                event_rx,
+                log_tx,
+                gate,
+                worker_shared,
+            );
             let _ = done_tx.send(());
         })
         .map_err(|e| format!("启动 Worker 失败: {e}"))?;
@@ -96,6 +109,7 @@ pub fn start_worker(settings: Arc<Mutex<Settings>>, data_dir: PathBuf) -> Result
 fn run_loop(
     settings: Arc<Mutex<Settings>>,
     data_dir: PathBuf,
+    shared_dir: PathBuf,
     cmd_rx: Receiver<WorkerCmd>,
     event_rx: Receiver<()>,
     log_tx: Sender<String>,
@@ -122,7 +136,14 @@ fn run_loop(
                     if method == "ocr" {
                         // OCR 可能耗时数秒甚至子进程挂起，放到独立线程执行并回传结果
                         start_ocr_async(
-                            &store, &settings, &data_dir, &gate, &log_tx, &params, resp,
+                            &store,
+                            &settings,
+                            &data_dir,
+                            &shared_dir,
+                            &gate,
+                            &log_tx,
+                            &params,
+                            resp,
                         );
                     } else {
                         let reply = handle_request(
@@ -185,6 +206,7 @@ fn start_ocr_async(
     store: &Arc<Store>,
     settings: &Arc<Mutex<Settings>>,
     data_dir: &PathBuf,
+    shared_dir: &PathBuf,
     gate: &Arc<PauseGate>,
     log_tx: &Sender<String>,
     params: &Value,
@@ -215,6 +237,7 @@ fn start_ocr_async(
         return;
     };
     let data_dir = data_dir.clone();
+    let shared_dir = shared_dir.clone();
     let gate = gate.clone();
     let store_data_dir = store.data_dir.clone();
     let settings = settings.clone();
@@ -223,7 +246,7 @@ fn start_ocr_async(
     let spawn = std::thread::Builder::new()
         .name("clipboard-ocr".into())
         .spawn(move || {
-            let reply = match crate::ocr::recognize(&data_dir, &path) {
+            let reply = match crate::ocr::recognize(&shared_dir, &data_dir, &path) {
                 Ok(text) if text.is_empty() => {
                     json!({ "ok": false, "message": "没有识别到文字" })
                 }

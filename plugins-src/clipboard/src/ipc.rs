@@ -123,14 +123,18 @@ fn serve_conn(
             let _ = write_reply(&mut writer, &json!({ "ok": false, "message": "后台已退出" }));
             break;
         }
-        // 面板操作（粘贴等）可能耗时几百毫秒；OCR 在后台线程执行需较长等待上限
+        // 面板操作（粘贴等）可能耗时几百毫秒；OCR 含自动下载模型可能较久，等待上限 300 秒
         let wait = if is_ocr {
-            Duration::from_secs(65)
+            Duration::from_secs(300)
         } else {
             Duration::from_secs(5)
         };
         let reply = rx.recv_timeout(wait).unwrap_or_else(|_| {
-            json!({ "ok": false, "message": "后台响应超时" })
+            if is_ocr {
+                json!({ "ok": false, "message": "OCR 处理超时（模型下载或识别耗时过长）" })
+            } else {
+                json!({ "ok": false, "message": "后台响应超时" })
+            }
         });
         if write_reply(&mut writer, &reply).is_err() {
             break;

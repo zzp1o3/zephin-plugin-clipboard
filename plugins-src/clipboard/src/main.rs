@@ -26,9 +26,20 @@ use crate::session::{WorkerCmd, start_worker};
 
 const PLUGIN_ID: &str = "com.zephin.clipboard";
 
+/// 由插件数据目录推导默认共享目录：`<data_dir>/../shared`（旧宿主兼容）。
+fn default_shared_dir(data_dir: &std::path::Path) -> PathBuf {
+    match data_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("shared"),
+        _ => PathBuf::from("shared"),
+    }
+}
+
 struct Runner {
     settings_value: Value,
     data_dir: PathBuf,
+    /// 宿主共享资源目录（OCR 模型）；默认由 data_dir 推导，可由 initialize 的 shared_dir 覆盖
+    shared_dir: PathBuf,
+    shared_dir_explicit: bool,
     settings: Arc<Mutex<Settings>>,
     worker: Option<session::WorkerHandle>,
     ipc: Option<ipc::IpcHandle>,
@@ -43,6 +54,8 @@ impl Runner {
         Self {
             settings_value: Value::Null,
             data_dir: PathBuf::from("."),
+            shared_dir: PathBuf::from("shared"),
+            shared_dir_explicit: false,
             settings: Arc::new(Mutex::new(Settings::default())),
             worker: None,
             ipc: None,
@@ -70,6 +83,15 @@ impl Runner {
         if let Some(dir) = params.get("data_dir").and_then(Value::as_str) {
             if !dir.trim().is_empty() {
                 self.data_dir = PathBuf::from(dir);
+                if !self.shared_dir_explicit {
+                    self.shared_dir = default_shared_dir(&self.data_dir);
+                }
+            }
+        }
+        if let Some(dir) = params.get("shared_dir").and_then(Value::as_str) {
+            if !dir.trim().is_empty() {
+                self.shared_dir = PathBuf::from(dir);
+                self.shared_dir_explicit = true;
             }
         }
         if let Some(settings) = params.get("settings") {
@@ -92,7 +114,11 @@ impl Runner {
         if let Ok(mut guard) = self.settings.lock() {
             *guard = parsed;
         }
-        let handle = start_worker(self.settings.clone(), self.data_dir.clone())?;
+        let handle = start_worker(
+            self.settings.clone(),
+            self.data_dir.clone(),
+            self.shared_dir.clone(),
+        )?;
         let ipc_handle = match ipc::start_server(handle.cmd_tx.clone()) {
             Ok(h) => h,
             Err(err) => {
@@ -181,12 +207,19 @@ impl Runner {
         {
             return json!({ "ok": false, "message": "后台已退出" });
         }
+        // OCR 可能先自动下载模型（约 31 MB），等待上限放宽到 300 秒
         rx.recv_timeout(if method == "ocr" {
-            std::time::Duration::from_secs(65)
+            std::time::Duration::from_secs(300)
         } else {
             std::time::Duration::from_secs(10)
         })
-        .unwrap_or_else(|_| json!({ "ok": false, "message": "后台响应超时" }))
+        .unwrap_or_else(|_| {
+            if method == "ocr" {
+                json!({ "ok": false, "message": "OCR 处理超时（模型下载或识别耗时过长）" })
+            } else {
+                json!({ "ok": false, "message": "后台响应超时" })
+            }
+        })
     }
 
     fn invoke(&mut self, command: &str, args: Value) -> Value {
@@ -293,6 +326,7 @@ fn selftest(runner: &mut Runner) -> Value {
         "worker": worker_ok,
         "store_ready": store_exists,
         "data_dir": runner.data_dir.display().to_string(),
+        "shared_dir": runner.shared_dir.display().to_string(),
     })
 }
 
@@ -320,6 +354,12 @@ fn main() {
             let mut runner = Runner::new();
             if let Some(dir) = args.iter().position(|a| a == "--data-dir").and_then(|i| args.get(i + 1)) {
                 runner.data_dir = PathBuf::from(dir);
+            }
+            if let Some(dir) = args.iter().position(|a| a == "--shared-dir").and_then(|i| args.get(i + 1)) {
+                runner.shared_dir = PathBuf::from(dir);
+                runner.shared_dir_explicit = true;
+            } else {
+                runner.shared_dir = default_shared_dir(&runner.data_dir);
             }
             let v = selftest(&mut runner);
             println!("{v}");

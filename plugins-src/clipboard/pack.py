@@ -8,7 +8,7 @@ root = pathlib.Path(__file__).resolve().parent
 repo = root.parent.parent
 exe = repo / "target" / "release" / "zephin-plugin-clipboard.exe"
 ocr_worker = repo / "target" / "release" / "zephin-translate-ocr.exe"
-out = repo / "assets" / "plugins" / "clipboard-0.1.0.zip"
+out = repo / "assets" / "plugins" / "clipboard-0.1.1.zip"
 out.parent.mkdir(parents=True, exist_ok=True)
 pkg = root / "package"
 assets = root / "assets"

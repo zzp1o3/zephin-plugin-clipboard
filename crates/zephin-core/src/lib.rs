@@ -7,6 +7,7 @@ pub mod hotkey;
 pub mod inbox;
 pub mod keyboard_hook;
 pub mod logging;
+pub mod ocr_assets;
 pub mod paths;
 pub mod shell;
 pub mod space_hook;

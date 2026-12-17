@@ -1,7 +1,8 @@
 //! 本地 OCR（PaddleOCR PP-OCRv6）：复用 translate 插件体系的 ocr-worker 子进程与模型。
 //!
 //! worker 协议见 plugins-src/translate-ocr/src/main.rs：stdin 一行 JSON 请求，stdout 一行 JSON 结果；
-//! 模型在共享数据目录 `translate/models/<preset>/`（与 translate 插件共用一份，避免重复下载）。
+//! 模型存放在宿主共享目录 `<shared_dir>/assets/ocr-models/<preset>`（与 translate 插件共用一份），
+//! 并兼容读取旧路径 `<data_dir>/translate/models/<preset>`；缺失时在 OCR 线程内自动下载。
 
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
+use zephin_core::ocr_assets::{ModelPaths, ensure_model, find_ready};
 
 const PRESETS: &[&str] = &["small", "tiny"];
 /// OCR 子进程总超时：模型加载 + 推理；超时强制 kill，避免挂起的引擎拖住调用方。
@@ -32,21 +34,26 @@ fn locate_worker() -> Result<PathBuf, String> {
     Err("本地 OCR 引擎缺失（ocr-worker.exe）".into())
 }
 
-/// 模型路径：优先复用 translate 已下载的模型，都没有则报错提示。
-fn locate_model(data_dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
-    let models_root = data_dir.join("translate").join("models");
+/// 查找已就绪的模型：优先共享目录，回退旧 translate 模型目录；preset 顺序 small -> tiny。
+fn locate_ready(shared_dir: &Path, data_dir: &Path) -> Option<ModelPaths> {
+    PRESETS
+        .iter()
+        .find_map(|preset| find_ready(shared_dir, Some(data_dir), preset))
+}
+
+/// 确保模型可用：没有就自动下载（在调用方后台 OCR 线程里执行，不阻塞主线程）。
+fn ensure_ready_model(shared_dir: &Path, data_dir: &Path) -> Result<ModelPaths, String> {
+    if let Some(paths) = locate_ready(shared_dir, data_dir) {
+        return Ok(paths);
+    }
+    let mut last_err = String::new();
     for preset in PRESETS {
-        let dir = models_root.join(preset);
-        let files = match *preset {
-            "tiny" => ["PP-OCRv6_det_tiny.onnx", "PP-OCRv6_rec_tiny.onnx", "ppocrv6_tiny_dict.txt"],
-            _ => ["PP-OCRv6_det_small.onnx", "PP-OCRv6_rec_small.onnx", "ppocrv6_dict.txt"],
-        };
-        let (det, rec, dict) = (dir.join(files[0]), dir.join(files[1]), dir.join(files[2]));
-        if det.is_file() && rec.is_file() && dict.is_file() {
-            return Ok((det, rec, dict));
+        match ensure_model(shared_dir, Some(data_dir), preset, |_, _, _| {}) {
+            Ok(paths) => return Ok(paths),
+            Err(err) => last_err = format!("{preset}: {err}"),
         }
     }
-    Err("OCR 模型未就绪：请先在「翻译」插件里下载 OCR 模型".into())
+    Err(format!("OCR 模型未就绪，自动下载失败：{last_err}"))
 }
 
 #[derive(Deserialize)]
@@ -170,16 +177,16 @@ fn wait_for_child(
 }
 
 /// 识别一张图片，返回按 y 排序拼接的文本。
-pub fn recognize(data_dir: &Path, image_path: &Path) -> Result<String, String> {
+pub fn recognize(shared_dir: &Path, data_dir: &Path, image_path: &Path) -> Result<String, String> {
     let worker = locate_worker()?;
-    let (det, rec, dict) = locate_model(data_dir)?;
+    let paths = ensure_ready_model(shared_dir, data_dir)?;
     let mut child = Command::new(&worker)
         .arg("--det")
-        .arg(&det)
+        .arg(&paths.det)
         .arg("--rec")
-        .arg(&rec)
+        .arg(&paths.rec)
         .arg("--dict")
-        .arg(&dict)
+        .arg(&paths.dict)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -269,6 +276,32 @@ mod tests {
         ];
         let sorted = sort_ocr_lines(lines);
         assert_eq!(sorted, vec!["有框", "无框一", "无框二"]);
+    }
+
+    #[test]
+    fn locate_ready_falls_back_to_legacy_translate_models() {
+        let root = std::env::temp_dir().join(format!(
+            "zephin-clipboard-ocr-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let shared = root.join("shared");
+        let data_dir = root.join("data");
+        let legacy = data_dir.join("translate").join("models").join("small");
+        std::fs::create_dir_all(&legacy).unwrap();
+        for name in [
+            "PP-OCRv6_det_small.onnx",
+            "PP-OCRv6_rec_small.onnx",
+            "ppocrv6_dict.txt",
+        ] {
+            std::fs::write(legacy.join(name), b"x").unwrap();
+        }
+        let found = locate_ready(&shared, &data_dir).expect("应回退旧目录");
+        assert_eq!(found.dir, legacy);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(windows)]

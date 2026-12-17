@@ -23,6 +23,11 @@ pub fn log_dir() -> PathBuf {
     config_dir().join("logs")
 }
 
+/// 插件之间共享的资源目录（目前存放共享 OCR 模型）：`<config_dir>/shared`。
+pub fn shared_dir() -> PathBuf {
+    config_dir().join("shared")
+}
+
 pub fn tmp_dir() -> PathBuf {
     config_dir().join("tmp")
 }
