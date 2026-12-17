@@ -2,6 +2,7 @@
 //! 后台 Worker 监听剪贴板与维护历史库；呼出面板 / 贴图以独立子进程运行（不创建托盘图标）。
 
 mod clip;
+mod history;
 mod ipc;
 mod monitor;
 mod models;
@@ -45,6 +46,7 @@ struct Runner {
     ipc: Option<ipc::IpcHandle>,
     ipc_port: Option<u16>,
     panel_child: Option<Child>,
+    history_child: Option<Child>,
     pin_child: Option<Child>,
     paste_sound_started: bool,
 }
@@ -61,6 +63,7 @@ impl Runner {
             ipc: None,
             ipc_port: None,
             panel_child: None,
+            history_child: None,
             pin_child: None,
             paste_sound_started: false,
         }
@@ -159,6 +162,12 @@ impl Runner {
                 Ok(None) => {}
             }
         }
+        if let Some(child) = self.history_child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => self.history_child = None,
+                Ok(None) => {}
+            }
+        }
         if let Some(child) = self.pin_child.as_mut() {
             match child.try_wait() {
                 Ok(Some(_)) | Err(_) => self.pin_child = None,
@@ -182,10 +191,10 @@ impl Runner {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let child = cmd.spawn().map_err(|e| format!("启动子进程失败: {e}"))?;
-        if args.first().map(|s| s.as_str()) == Some("--panel") {
-            self.panel_child = Some(child);
-        } else {
-            self.pin_child = Some(child);
+        match args.first().map(|s| s.as_str()) {
+            Some("--panel") => self.panel_child = Some(child),
+            Some("--history") => self.history_child = Some(child),
+            _ => self.pin_child = Some(child),
         }
         Ok(())
     }
@@ -257,6 +266,37 @@ impl Runner {
                     Err(err) => json!({ "ok": false, "message": err }),
                 }
             }
+            "open_history" => {
+                if let Err(err) = self.ensure_worker() {
+                    return json!({ "ok": false, "message": err });
+                }
+                self.poll_children();
+                // 已有历史窗口时再次点击视为关闭，避免叠开多个窗口
+                if let Some(child) = self.history_child.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    self.history_child = None;
+                    return json!({ "ok": true, "message": "历史窗口已关闭" });
+                }
+                let port = self.ipc_port.unwrap_or(0);
+                if port == 0 {
+                    return json!({ "ok": false, "message": "后台 IPC 未启动" });
+                }
+                let data_dir = self.data_dir.join("clipboard").to_string_lossy().to_string();
+                let shared_dir = self.shared_dir.to_string_lossy().to_string();
+                match self.spawn_detached(&[
+                    "--history".into(),
+                    "--port".into(),
+                    port.to_string(),
+                    "--data-dir".into(),
+                    data_dir,
+                    "--shared-dir".into(),
+                    shared_dir,
+                ]) {
+                    Ok(()) => json!({ "ok": true, "message": "历史窗口已打开" }),
+                    Err(err) => json!({ "ok": false, "message": err }),
+                }
+            }
             "pin" => {
                 // args: { id } —— 导出图片到临时文件后拉起贴图窗口
                 let reply = self.worker_request("detail", args.clone());
@@ -300,11 +340,16 @@ impl Runner {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Some(child) = self.history_child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         if let Some(child) = self.pin_child.as_mut() {
             let _ = child.kill();
             let _ = child.wait();
         }
         self.panel_child = None;
+        self.history_child = None;
         self.pin_child = None;
         // 关闭 IPC 监听（释放端口，带超时 join）
         if let Some(mut ipc) = self.ipc.take() {
@@ -348,6 +393,10 @@ fn main() {
         }
         Some("--pin") => {
             let code = clipboard_panel::run_pin(&args);
+            std::process::exit(code);
+        }
+        Some("--history") => {
+            let code = history::run_history(&args);
             std::process::exit(code);
         }
         Some("--selftest") => {
@@ -398,7 +447,7 @@ fn run_server() {
             "initialize" => {
                 runner.apply_settings(&req.clone().get("params").cloned().unwrap_or(Value::Null));
                 runner.ensure_paste_sound_listener();
-                json!({ "jsonrpc": "2.0", "id": id, "result": { "name": "剪贴板", "version": "0.1.0" } })
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "name": "剪贴板", "version": env!("CARGO_PKG_VERSION") } })
             }
             "activate" => {
                 // 剪贴板监听需要常驻：激活即启动 Worker（不像按需型插件那样等首次调用）

@@ -11,27 +11,40 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
-use zephin_core::ocr_assets::{ModelPaths, ensure_model, find_ready};
+use zephin_core::ocr_assets::{
+    ModelPaths, ensure_model, ensure_worker, find_ready, find_worker,
+};
 
 const PRESETS: &[&str] = &["small", "tiny"];
 /// OCR 子进程总超时：模型加载 + 推理；超时强制 kill，避免挂起的引擎拖住调用方。
 const OCR_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 定位 OCR worker 可执行文件（与 translate 相同的定位顺序）。
-fn locate_worker() -> Result<PathBuf, String> {
-    if let Ok(path) = std::env::var("ZEPHIN_TRANSLATE_OCR_WORKER") {
-        let p = PathBuf::from(path);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
+/// 插件自身所在目录（旧版把 ocr-worker.exe 与 plugin.exe 放在一起，保留兼容）。
+fn exe_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("获取插件路径失败：{e}"))?;
-    let dir = exe.parent().ok_or("无法确定插件目录")?;
-    let worker = dir.join("ocr-worker.exe");
-    if worker.is_file() {
-        return Ok(worker);
-    }
-    Err("本地 OCR 引擎缺失（ocr-worker.exe）".into())
+    exe.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "无法确定插件目录".to_string())
+}
+
+/// 定位 OCR worker：优先共享目录 `<shared_dir>/runtimes/ocr-worker/ocr-worker.exe`，
+/// 回退环境变量与旧版插件目录；不触发下载。
+fn locate_worker(shared_dir: &Path) -> Result<PathBuf, String> {
+    let dir = exe_dir()?;
+    find_worker(shared_dir, &[dir.as_path()]).ok_or_else(|| {
+        format!(
+            "缺少本地 OCR 引擎：共享目录 {} 与插件目录 {} 均未找到 ocr-worker.exe",
+            zephin_core::ocr_assets::worker_dir(shared_dir).display(),
+            dir.display()
+        )
+    })
+}
+
+/// 确保 OCR worker 可用：找不到时在后台 OCR 线程内自动下载共享 worker。
+fn ensure_worker_path(shared_dir: &Path) -> Result<PathBuf, String> {
+    let dir = exe_dir()?;
+    ensure_worker(shared_dir, &[dir.as_path()], |_, _, _| {})
+        .map_err(|e| format!("本地 OCR 引擎缺失，自动下载失败：{e}"))
 }
 
 /// 查找已就绪的模型：优先共享目录，回退旧 translate 模型目录；preset 顺序 small -> tiny。
@@ -178,8 +191,12 @@ fn wait_for_child(
 
 /// 识别一张图片，返回按 y 排序拼接的文本。
 pub fn recognize(shared_dir: &Path, data_dir: &Path, image_path: &Path) -> Result<String, String> {
-    let worker = locate_worker()?;
     let paths = ensure_ready_model(shared_dir, data_dir)?;
+    // 优先复用共享/旧版目录里已有的 worker；缺失时在后台 OCR 线程内自动下载共享 worker
+    let worker = match locate_worker(shared_dir) {
+        Ok(path) => path,
+        Err(_) => ensure_worker_path(shared_dir)?,
+    };
     let mut child = Command::new(&worker)
         .arg("--det")
         .arg(&paths.det)

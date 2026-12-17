@@ -105,6 +105,102 @@ pub fn model_dir(shared_dir: &Path, preset: &str) -> PathBuf {
         .join(preset_key(preset))
 }
 
+// ───────────────────────────── 独立 OCR worker 资产
+
+/// 独立 OCR worker 文件名（GitHub Release 资产）。
+const OCR_WORKER_FILE_NAME: &str = "ocr-worker.exe";
+const OCR_WORKER_URL: &str =
+    "https://github.com/zzp1o3/zephin-plugin-translate/releases/download/v0.1.1/ocr-worker.exe";
+const OCR_WORKER_SHA256: &str =
+    "0dd7634d3065182559162ac63c349f127b9ff6394141a2d60e4df72ef534d66a";
+const OCR_WORKER_SIZE: u64 = 13_079_552;
+/// 开发/调试时可覆盖 worker 路径的环境变量。
+const OCR_WORKER_ENV: &str = "ZEPHIN_TRANSLATE_OCR_WORKER";
+/// 同一 worker 资产的并发下载互斥体名。
+const OCR_WORKER_LOCK: &str = "Local\\ZephinOcrWorkerLock";
+
+/// 共享 OCR worker 运行时目录：`<shared_dir>/runtimes/ocr-worker`。
+pub fn worker_dir(shared_dir: &Path) -> PathBuf {
+    shared_dir.join("runtimes").join("ocr-worker")
+}
+
+/// 查找已存在的 OCR worker，顺序：共享目录 → 环境变量覆盖 → 各插件旧目录（install_dir）。
+pub fn find_worker(shared_dir: &Path, legacy_dirs: &[&Path]) -> Option<PathBuf> {
+    let shared = worker_dir(shared_dir).join(OCR_WORKER_FILE_NAME);
+    if shared.is_file() {
+        return Some(shared);
+    }
+    if let Ok(path) = std::env::var(OCR_WORKER_ENV) {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for dir in legacy_dirs {
+        let candidate = dir.join(OCR_WORKER_FILE_NAME);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 确保 OCR worker 可用：缺失时从 GitHub Release 下载、校验 SHA-256 与大小后原子落盘到共享目录。
+/// `progress(阶段文本, 已完成, 总量)`；失败会清理临时文件。
+pub fn ensure_worker<F: FnMut(&str, u64, u64)>(
+    shared_dir: &Path,
+    legacy_dirs: &[&Path],
+    mut progress: F,
+) -> Result<PathBuf, String> {
+    if let Some(path) = find_worker(shared_dir, legacy_dirs) {
+        return Ok(path);
+    }
+    let dest = worker_dir(shared_dir).join(OCR_WORKER_FILE_NAME);
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "无效的 OCR worker 路径".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建 OCR worker 目录失败：{e}"))?;
+    // 同一 worker 的并发下载串行化；即使拿锁超时，唯一临时文件 + 校验后 rename 也不会互相踩坏
+    let _guard = NamedMutex::acquire(OCR_WORKER_LOCK, 300_000);
+    if _guard.is_none() {
+        eprintln!("获取 OCR worker 下载锁超时，继续使用唯一临时文件下载");
+    }
+    // 拿到锁后重查一次：可能其它进程刚刚下载完成
+    if let Some(path) = find_worker(shared_dir, legacy_dirs) {
+        return Ok(path);
+    }
+    // 共享目录里已有校验一致的成品则直接复用
+    if file_matches_expected(&dest, OCR_WORKER_SIZE, OCR_WORKER_SHA256) {
+        progress(OCR_WORKER_FILE_NAME, OCR_WORKER_SIZE, OCR_WORKER_SIZE);
+        return Ok(dest);
+    }
+    let stage = format!("下载 {OCR_WORKER_FILE_NAME}");
+    progress(&stage, 0, OCR_WORKER_SIZE);
+    let (temp_path, _) = download_to_temp(
+        OCR_WORKER_URL,
+        &dest,
+        |done, total| {
+            let total = if total > 0 { total } else { OCR_WORKER_SIZE };
+            progress(&stage, done.min(total), total);
+        },
+        60_000,
+        OCR_WORKER_SIZE,
+    )?;
+    commit_verified_file(
+        &temp_path,
+        &dest,
+        OCR_WORKER_FILE_NAME,
+        OCR_WORKER_SIZE,
+        OCR_WORKER_SHA256,
+    )?;
+    let done_stage = format!("已校验 {OCR_WORKER_FILE_NAME}");
+    progress(&done_stage, OCR_WORKER_SIZE, OCR_WORKER_SIZE);
+    Ok(dest)
+}
+
 /// 给定模型目录推导三个文件路径。
 fn paths_in_dir(dir: &Path, preset: &str) -> ModelPaths {
     let files = model_files(preset);
@@ -773,43 +869,53 @@ fn download_to_temp<F: FnMut(u64, u64)>(
 
 // ───────────────────────────── 校验与提交流程
 
-/// 现有成品文件是否与清单中的尺寸和 SHA-256 完全一致。
-fn file_matches(path: &Path, file: &ModelFile) -> bool {
+/// 现有成品文件是否与期望的尺寸和 SHA-256 完全一致。
+fn file_matches_expected(path: &Path, size: u64, sha256: &str) -> bool {
     std::fs::metadata(path)
-        .map(|m| m.len() == file.size)
+        .map(|m| m.len() == size)
         .unwrap_or(false)
         && sha256_file(path)
-            .map(|actual| actual == file.sha256)
+            .map(|actual| actual == sha256)
             .unwrap_or(false)
 }
 
-/// 校验下载完成的临时文件，通过后原子替换到目标路径；
+/// 现有成品文件是否与清单中的尺寸和 SHA-256 完全一致。
+fn file_matches(path: &Path, file: &ModelFile) -> bool {
+    file_matches_expected(path, file.size, file.sha256)
+}
+
+/// 校验下载完成的临时文件（大小 + SHA-256），通过后原子替换到目标路径；
 /// rename 失败时若目标位置已有校验通过的成品则复用之，任何失败分支都会清理临时文件。
-fn commit_verified_temp(temp: &Path, dest: &Path, file: &ModelFile) -> Result<(), String> {
+fn commit_verified_file(
+    temp: &Path,
+    dest: &Path,
+    label: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
     let result = (|| -> Result<(), String> {
         let meta = std::fs::metadata(temp).map_err(|e| format!("读取下载临时文件失败：{e}"))?;
-        if meta.len() != file.size {
+        if meta.len() != expected_size {
             return Err(format!(
-                "模型文件 {} 大小不符（期望 {}，实际 {}）",
-                file.name, file.size, meta.len()
+                "文件 {label} 大小不符（期望 {expected_size}，实际 {}）",
+                meta.len()
             ));
         }
-        let actual = sha256_file(temp).map_err(|e| format!("校验模型文件失败：{e}"))?;
-        if actual != file.sha256 {
+        let actual = sha256_file(temp).map_err(|e| format!("校验文件失败：{e}"))?;
+        if actual != expected_sha256 {
             return Err(format!(
-                "模型文件 {} 的 SHA-256 校验失败（期望 {}，实际 {}）",
-                file.name, file.sha256, actual
+                "文件 {label} 的 SHA-256 校验失败（期望 {expected_sha256}，实际 {actual}）"
             ));
         }
         match rename_replace(temp, dest) {
             Ok(()) => Ok(()),
             Err(rename_err) => {
                 // 可能是其它进程已经放好了同名成品：校验一致就直接复用
-                if file_matches(dest, file) {
+                if file_matches_expected(dest, expected_size, expected_sha256) {
                     let _ = std::fs::remove_file(temp);
                     Ok(())
                 } else {
-                    Err(format!("保存模型文件失败：{rename_err}"))
+                    Err(format!("保存文件失败：{rename_err}"))
                 }
             }
         }
@@ -818,6 +924,11 @@ fn commit_verified_temp(temp: &Path, dest: &Path, file: &ModelFile) -> Result<()
         let _ = std::fs::remove_file(temp);
     }
     result
+}
+
+/// 模型文件版本：校验清单条目后原子落盘，失败清理临时文件。
+fn commit_verified_temp(temp: &Path, dest: &Path, file: &ModelFile) -> Result<(), String> {
+    commit_verified_file(temp, dest, file.name, file.size, file.sha256)
 }
 
 /// 确保指定 OCR 模型可用：缺失时下载并按 SHA-256 校验。
@@ -1006,6 +1117,148 @@ mod tests {
         commit_verified_temp(&temp, &dest, &good).unwrap();
         assert!(!temp.exists());
         assert!(file_matches(&dest, &good));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 测试期间隔离 OCR_WORKER 环境变量（避免开发机上的覆盖值影响 find_worker 顺序测试）。
+    struct WorkerEnvGuard {
+        saved: Option<std::ffi::OsString>,
+    }
+
+    impl WorkerEnvGuard {
+        fn new() -> Self {
+            let saved = std::env::var_os(OCR_WORKER_ENV);
+            unsafe { std::env::remove_var(OCR_WORKER_ENV) };
+            Self { saved }
+        }
+
+        fn set(&self, value: &Path) {
+            unsafe { std::env::set_var(OCR_WORKER_ENV, value) };
+        }
+    }
+
+    impl Drop for WorkerEnvGuard {
+        fn drop(&mut self) {
+            match &self.saved {
+                Some(value) => unsafe { std::env::set_var(OCR_WORKER_ENV, value) },
+                None => unsafe { std::env::remove_var(OCR_WORKER_ENV) },
+            }
+        }
+    }
+
+    static WORKER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn worker_dir_derivation() {
+        let shared = Path::new("C:/data/shared");
+        assert_eq!(
+            worker_dir(shared),
+            shared.join("runtimes").join("ocr-worker")
+        );
+        assert_eq!(
+            worker_dir(shared).join(OCR_WORKER_FILE_NAME),
+            shared.join("runtimes").join("ocr-worker").join("ocr-worker.exe")
+        );
+    }
+
+    #[test]
+    fn find_worker_orders_shared_env_and_legacy() {
+        let _guard = WORKER_TEST_LOCK.lock().unwrap();
+        let env = WorkerEnvGuard::new();
+        let root = temp_dir("worker-find");
+        let shared = root.join("shared");
+        let legacy_a = root.join("legacy-a");
+        let legacy_b = root.join("legacy-b");
+        let env_worker = root.join("env").join(OCR_WORKER_FILE_NAME);
+        let shared_worker = worker_dir(&shared).join(OCR_WORKER_FILE_NAME);
+        let legacy_a_worker = legacy_a.join(OCR_WORKER_FILE_NAME);
+        let legacy_b_worker = legacy_b.join(OCR_WORKER_FILE_NAME);
+
+        // 什么都没有时返回 None
+        assert!(find_worker(&shared, &[legacy_a.as_path(), legacy_b.as_path()]).is_none());
+
+        // 只有 legacy：按传入顺序命中第一个存在的
+        touch_named(&legacy_b_worker, 2);
+        assert_eq!(
+            find_worker(&shared, &[legacy_a.as_path(), legacy_b.as_path()]),
+            Some(legacy_b_worker.clone())
+        );
+        touch_named(&legacy_a_worker, 2);
+        assert_eq!(
+            find_worker(&shared, &[legacy_a.as_path(), legacy_b.as_path()]),
+            Some(legacy_a_worker.clone())
+        );
+
+        // 环境变量指向存在的文件时优先于 legacy
+        touch_named(&env_worker, 2);
+        env.set(&env_worker);
+        assert_eq!(
+            find_worker(&shared, &[legacy_a.as_path(), legacy_b.as_path()]),
+            Some(env_worker.clone())
+        );
+
+        // 共享目录优先于环境变量与 legacy
+        touch_named(&shared_worker, 2);
+        assert_eq!(
+            find_worker(&shared, &[legacy_a.as_path(), legacy_b.as_path()]),
+            Some(shared_worker.clone())
+        );
+        // 删除共享目录文件后回落到环境变量
+        std::fs::remove_file(&shared_worker).unwrap();
+        assert_eq!(
+            find_worker(&shared, &[legacy_a.as_path(), legacy_b.as_path()]),
+            Some(env_worker.clone())
+        );
+        // 环境变量指向不存在的文件时跳过，继续 legacy
+        env.set(&root.join("missing").join(OCR_WORKER_FILE_NAME));
+        assert_eq!(
+            find_worker(&shared, &[legacy_a.as_path(), legacy_b.as_path()]),
+            Some(legacy_a_worker.clone())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn worker_constants_are_well_formed() {
+        assert!(OCR_WORKER_URL.starts_with("https://"));
+        assert!(OCR_WORKER_URL.ends_with("/ocr-worker.exe"));
+        assert_eq!(OCR_WORKER_SHA256.len(), 64);
+        assert!(OCR_WORKER_SHA256.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(OCR_WORKER_SIZE > 1_000_000);
+    }
+
+    #[test]
+    fn worker_commit_rejects_sha_mismatch_and_cleans_temp() {
+        let dir = temp_dir("worker-sha");
+        let temp = dir.join("ocr-worker.exe.part");
+        let dest = worker_dir(&dir.join("shared")).join(OCR_WORKER_FILE_NAME);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&temp, b"not a real worker").unwrap();
+        let err = commit_verified_file(
+            &temp,
+            &dest,
+            OCR_WORKER_FILE_NAME,
+            b"not a real worker".len() as u64,
+            OCR_WORKER_SHA256,
+        )
+        .unwrap_err();
+        assert!(err.contains("SHA-256"), "实际错误：{err}");
+        assert!(!temp.exists(), "校验失败必须清理临时文件");
+        assert!(!dest.exists(), "校验失败不应落盘目标文件");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn worker_commit_moves_verified_file_into_place() {
+        let dir = temp_dir("worker-ok");
+        let temp = dir.join("ocr-worker.exe.part");
+        let dest = worker_dir(&dir.join("shared")).join(OCR_WORKER_FILE_NAME);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&temp, b"abc").unwrap();
+        let good_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        commit_verified_file(&temp, &dest, OCR_WORKER_FILE_NAME, 3, good_sha).unwrap();
+        assert!(!temp.exists());
+        assert!(file_matches_expected(&dest, 3, good_sha));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
