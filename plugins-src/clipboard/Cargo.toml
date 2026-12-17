@@ -1,0 +1,39 @@
+[package]
+name = "zephin-plugin-clipboard"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "zephin_clipboard_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zephin-plugin-clipboard"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+image = { version = "0.25.10", features = ["png"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+raw-window-handle = "0.6.2"
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "system_fonts", "links"] }
+egui = "0.38.1"
+zephin-ui = { version = "0.1.0", path = "../../crates/zephin-ui" }
+zephin-core = { version = "0.1.0", path = "../../crates/zephin-core" }
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_Media_Audio",
+    "Win32_Media_Multimedia",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+] }

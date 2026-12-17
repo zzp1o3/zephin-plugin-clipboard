@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/zephin-core",
+    "crates/zephin-ui",
+    "plugins-src/clipboard",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,143 @@
+{
+  "api_version": 1,
+  "id": "com.zephin.clipboard",
+  "name": "剪贴板",
+  "description": "剪贴板历史与快速取用：文本 / 图片 / 文件记录，热键面板与空格粘贴，支持合并粘贴、贴图、OCR 与音效。",
+  "version": "0.1.0",
+  "min_host_version": "0.1.0",
+  "author": {
+    "name": "Zephin",
+    "github": "zzp1o3"
+  },
+  "repo": "https://github.com/zzp1o3/zephin-plugin-clipboard",
+  "license": "MIT",
+  "icon": "",
+  "runtime": {
+    "kind": "native",
+    "entry": "plugin.exe",
+    "args": [],
+    "timeout_ms": 3000
+  },
+  "permissions": [
+    "storage",
+    "clipboard.read",
+    "clipboard.write",
+    "hotkeys",
+    "process.exec"
+  ],
+  "contributes": {
+    "pages": [
+      {
+        "id": "main",
+        "title": "剪贴板",
+        "icon": "clipboard",
+        "settings": [
+          {
+            "type": "switch",
+            "key": "monitor_enabled",
+            "label": "启用剪贴板记录",
+            "default": true
+          },
+          {
+            "type": "slider",
+            "key": "history_limit",
+            "label": "历史上限",
+            "hint": "自动淘汰最旧的非收藏条目",
+            "min": 10,
+            "max": 1000,
+            "step": 10,
+            "default": 100,
+            "suffix": "条"
+          },
+          {
+            "type": "switch",
+            "key": "save_images",
+            "label": "保存图片",
+            "hint": "关闭后只记录尺寸、不保存图片",
+            "default": true
+          },
+          {
+            "type": "slider",
+            "key": "image_max_size_mb",
+            "label": "图片大小上限",
+            "min": 2,
+            "max": 50,
+            "step": 1,
+            "default": 15,
+            "suffix": "MB"
+          },
+          {
+            "type": "text",
+            "key": "excluded_apps",
+            "label": "排除应用",
+            "hint": "进程名用逗号分隔，如 1Password,keepass",
+            "default": "",
+            "placeholder": "1Password,keepass"
+          },
+          {
+            "type": "switch",
+            "key": "paste_with_format",
+            "label": "默认带格式粘贴",
+            "default": true
+          },
+          {
+            "type": "slider",
+            "key": "paste_pause_ms",
+            "label": "粘贴后暂停记录",
+            "hint": "粘贴写回期间不记录，避免重复入库",
+            "min": 300,
+            "max": 2000,
+            "step": 100,
+            "default": 800,
+            "suffix": "ms"
+          },
+          {
+            "type": "switch",
+            "key": "sound_enabled",
+            "label": "音效反馈",
+            "default": true
+          },
+          {
+            "type": "text",
+            "key": "copy_sound_path",
+            "label": "复制音效",
+            "hint": "留空使用内置提示音",
+            "default": "",
+            "placeholder": "C:\\Media\\copy.wav"
+          },
+          {
+            "type": "text",
+            "key": "paste_sound_path",
+            "label": "粘贴音效",
+            "hint": "留空使用内置提示音",
+            "default": "",
+            "placeholder": "C:\\Media\\paste.wav"
+          },
+          {
+            "type": "button",
+            "id": "open_panel",
+            "label": "呼出剪贴板面板",
+            "command": "open_panel"
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "id": "open_panel",
+        "title": "呼出剪贴板面板",
+        "default_hotkey": "Alt+C"
+      },
+      {
+        "id": "toggle_monitor",
+        "title": "暂停 / 恢复剪贴板记录",
+        "default_hotkey": ""
+      },
+      {
+        "id": "paste_plain_text",
+        "title": "把当前剪贴板内容转为纯文本粘贴",
+        "default_hotkey": ""
+      }
+    ]
+  }
+}
