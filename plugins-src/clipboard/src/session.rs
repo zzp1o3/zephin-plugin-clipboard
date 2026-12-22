@@ -123,6 +123,9 @@ fn run_loop(
             return;
         }
     };
+    for note in &store.init_notes {
+        let _ = log_tx.send(format!("剪贴板存储：{note}"));
+    }
     let _ = log_tx.send("剪贴板监听已启动".into());
     // 启动时以当前剪贴板序列号为基线：启动前就躺在剪贴板里的内容不算一次新复制，
     // 不重复入库也不播放复制音效。

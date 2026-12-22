@@ -35,6 +35,60 @@ fn default_shared_dir(data_dir: &std::path::Path) -> PathBuf {
     }
 }
 
+/// 插件日志是否已在本次进程内清理过旧文件（best-effort，一次即可）。
+static LOG_PRUNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// 插件日志落盘：`<data_dir>/logs/clipboard-YYYYMMDD.log`，按天分文件、保留 7 天。
+/// 2026-12-22 之前日志只进宿主内存环形缓冲，进程退出即丢——坏库问题四天无据可查的根因之一。
+fn append_log_file(data_dir: &std::path::Path, lines: &[String]) {
+    use std::fs::OpenOptions;
+    let log_dir = data_dir.join("logs");
+    if std::fs::create_dir_all(&log_dir).is_err() {
+        return;
+    }
+    if LOG_PRUNED.get().is_none() {
+        prune_old_logs(&log_dir);
+        let _ = LOG_PRUNED.set(());
+    }
+    let (y, m, d) = local_today();
+    let path = log_dir.join(format!("clipboard-{y:04}{m:02}{d:02}.log"));
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|v| v.as_secs())
+            .unwrap_or(0);
+        for line in lines {
+            let _ = writeln!(file, "[{secs}] {line}");
+        }
+    }
+}
+
+/// 清理 7 天前的旧日志（按文件修改时间判断，best-effort）。
+fn prune_old_logs(log_dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(log_dir) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 86_400);
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                if let Ok(modified) = meta.modified() {
+                    if modified < cutoff {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 本地日期（年, 月, 日），取自 Win32 GetLocalTime。
+fn local_today() -> (u16, u16, u16) {
+    // SAFETY: 系统调用，无副作用
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (st.wYear, st.wMonth, st.wDay)
+}
+
 struct Runner {
     settings_value: Value,
     data_dir: PathBuf,
@@ -144,6 +198,10 @@ impl Runner {
                 lines.push(line);
             }
         }
+        if lines.is_empty() {
+            return;
+        }
+        append_log_file(&self.data_dir, &lines);
         for line in lines {
             let msg = json!({
                 "jsonrpc": "2.0",
@@ -422,14 +480,39 @@ fn main() {
 
 fn run_server() {
     let mut runner = Runner::new();
-    let stdin = std::io::stdin();
     let mut initialized = false;
-    loop {
+    // stdin 读线程 + 200ms 超时轮询：空闲时也能排空 Worker 日志（此前 read_line 阻塞，
+    // 日志要等下一条请求才被 poll——落盘与 host.log 都会无限滞后）
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
         let mut line = String::new();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        loop {
+            line.clear();
+            match stdin.lock().read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if req_tx.send(line.clone()).is_err() {
+                        break;
+                    }
+                }
+            }
         }
+    });
+    loop {
+        let line = match req_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(line) => line,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                runner.poll_host_logs();
+                runner.poll_children();
+                continue;
+            }
+            // stdin 关闭（宿主退出）：排空剩余日志再走
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                runner.poll_host_logs();
+                break;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }

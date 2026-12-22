@@ -14,6 +14,8 @@ pub struct Store {
     conn: Connection,
     pub image_dir: PathBuf,
     pub data_dir: PathBuf,
+    /// 打开期间的异常处理记录（如损坏自愈），调用方负责转成日志。
+    pub init_notes: Vec<String>,
 }
 
 /// 从 CapturedFormats 判定条目主类型与归一化文本（判定口径照上游：image > file > rich > text）。
@@ -65,6 +67,49 @@ fn crc(bytes: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
+/// 打开数据库并做一次健康体检；返回 Err 时连接已关闭（调用方可安全改名重建）。
+fn open_checked(db_path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open(db_path)
+        .map_err(|e| format!("打开数据库失败: {e}"))?;
+    // 先把 WAL 收进主文件再体检：quick_check 只查主文件，不查 WAL 里的帧
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    quick_check_verdict(&conn)?;
+    Ok(conn)
+}
+
+/// 损坏判定：quick_check 不为 ok（或本身报错）都算损坏。
+fn quick_check_verdict(conn: &Connection) -> Result<(), String> {
+    match conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)) {
+        Ok(s) if s == "ok" => Ok(()),
+        Ok(s) => Err(s),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// 把损坏的三件套（db/-wal/-shm）原地改名 `.corrupt-<unix秒>` 隔离，返回时间戳。
+/// 不删除：现场留给人工检查；Windows 上打开着的文件不能 rename，调用方须先关闭连接。
+fn quarantine_corrupt_db(db_path: &Path) -> String {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .to_string();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = db_path.as_os_str().to_os_string();
+        name.push(suffix);
+        let from = PathBuf::from(name);
+        if !from.exists() {
+            continue;
+        }
+        let mut to = from.as_os_str().to_os_string();
+        to.push(format!(".corrupt-{stamp}"));
+        if let Err(err) = std::fs::rename(&from, PathBuf::from(to)) {
+            eprintln!("隔离损坏库文件失败 {}: {err}", from.display());
+        }
+    }
+    stamp
+}
+
 impl Store {
     pub fn open(data_dir: &Path) -> Result<Self, String> {
         let db_dir = data_dir.join("clipboard");
@@ -73,12 +118,26 @@ impl Store {
         let image_dir = db_dir.join(IMAGE_DIR_NAME);
         std::fs::create_dir_all(&image_dir)
             .map_err(|e| format!("创建图片目录失败: {e}"))?;
-        let conn = Connection::open(db_dir.join("clipboard.db"))
-            .map_err(|e| format!("打开数据库失败: {e}"))?;
+        let db_path = db_dir.join("clipboard.db");
+        let mut init_notes = Vec::new();
+        let conn = match open_checked(&db_path) {
+            Ok(conn) => conn,
+            Err(verdict) => {
+                // 损坏自愈：连接已随 Err 关闭；三件套改名隔离（保留现场不删）后重建。
+                // 2026-12-22 实锤：迁移裸拷活库撕裂页后，面板永远报
+                // "database disk image is malformed"；与其永久坏死不如隔离重建（丢历史不丢功能）。
+                let stamp = quarantine_corrupt_db(&db_path);
+                init_notes.push(format!(
+                    "历史库损坏（{verdict}），已隔离为 *.corrupt-{stamp} 并重建"
+                ));
+                open_checked(&db_path)?
+            }
+        };
         let store = Self {
             conn,
             image_dir,
             data_dir: db_dir,
+            init_notes,
         };
         store.create_tables()?;
         Ok(store)
