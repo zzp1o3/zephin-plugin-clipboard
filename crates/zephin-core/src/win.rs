@@ -41,6 +41,53 @@ pub fn open_in_explorer(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// 弹出系统文件夹选择框；取消返回 Ok(None)。
+pub fn pick_folder(title: &str) -> Result<Option<String>, String> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+        SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = hr.is_ok();
+        let result = (|| -> Result<Option<String>, String> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("创建文件夹选择框失败：{e}"))?;
+            let options = dialog.GetOptions().unwrap_or_default();
+            dialog
+                .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                .map_err(|e| format!("设置文件夹选择框失败：{e}"))?;
+            let title_w = to_wide(title);
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+            let owner = GetForegroundWindow();
+            let owner = if owner.0.is_null() { None } else { Some(owner) };
+            if dialog.Show(owner).is_err() {
+                return Ok(None);
+            }
+            let item = dialog
+                .GetResult()
+                .map_err(|e| format!("获取所选文件夹失败：{e}"))?;
+            let name = item
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .map_err(|e| format!("读取所选文件夹路径失败：{e}"))?;
+            let path = name
+                .to_string()
+                .map_err(|e| format!("解析所选文件夹路径失败：{e}"))?;
+            CoTaskMemFree(Some(name.0 as *const std::ffi::c_void));
+            Ok(Some(path))
+        })();
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
 /// 当前进程是否以管理员权限运行。
 pub fn is_elevated() -> bool {
     unsafe {

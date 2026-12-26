@@ -9,7 +9,7 @@ import zipfile
 root = pathlib.Path(__file__).resolve().parent
 repo = root.parent.parent
 exe = repo / "target" / "release" / "zephin-plugin-clipboard.exe"
-out = repo / "assets" / "plugins" / "clipboard-0.1.3.zip"
+out = repo / "assets" / "plugins" / "clipboard-0.1.4.zip"
 if not exe.is_file():
     raise SystemExit(f"缺少插件可执行文件：{exe}（先运行 cargo build --release -p zephin-plugin-clipboard）")
 out.parent.mkdir(parents=True, exist_ok=True)

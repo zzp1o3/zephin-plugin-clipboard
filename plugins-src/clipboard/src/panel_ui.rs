@@ -35,13 +35,14 @@ const FOOTER_H: f32 = 34.0;
 
 #[derive(Clone)]
 enum ThumbEntry {
-    Ready(egui::TextureHandle),
+    /// 纹理 + 主色（等比缩放留白底色，2026-12-26）
+    Ready(egui::TextureHandle, Color32),
     Failed(String),
 }
 
 struct ThumbStore {
-    tx: Sender<(String, Result<egui::ColorImage, String>)>,
-    rx: Receiver<(String, Result<egui::ColorImage, String>)>,
+    tx: Sender<(String, Result<(egui::ColorImage, Color32), String>)>,
+    rx: Receiver<(String, Result<(egui::ColorImage, Color32), String>)>,
     cache: HashMap<String, ThumbEntry>,
     pending: HashSet<String>,
 }
@@ -63,13 +64,13 @@ impl ThumbStore {
         while let Ok((path, result)) = self.rx.try_recv() {
             self.pending.remove(&path);
             match result {
-                Ok(image) => {
+                Ok((image, dom)) => {
                     let tex = ctx.load_texture(
                         format!("zephin_clip_thumb_{}", path),
                         image,
                         TextureOptions::LINEAR,
                     );
-                    self.cache.insert(path, ThumbEntry::Ready(tex));
+                    self.cache.insert(path, ThumbEntry::Ready(tex, dom));
                 }
                 Err(err) => {
                     self.cache.insert(path, ThumbEntry::Failed(err));
@@ -297,26 +298,30 @@ fn file_ext_upper(path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 「可解码图片」扩展名（决定是否请求缩略图），与 panel_fan 同口径，
+/// 必须与 Cargo.toml 里 image crate 启用的解码特性一致。
 fn is_image_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_uppercase().as_str(),
-        "PNG" | "JPG" | "JPEG" | "GIF" | "BMP" | "WEBP" | "ICO" | "SVG"
+        "PNG" | "JPG" | "JPEG" | "JFIF" | "JPE" | "GIF" | "BMP" | "WEBP" | "TIF" | "TIFF"
+            | "ICO"
     )
 }
 
 fn ext_color(ext: &str) -> Color32 {
     match ext.to_ascii_uppercase().as_str() {
-        "PNG" | "JPG" | "JPEG" | "GIF" | "BMP" | "WEBP" | "SVG" | "ICO" => {
-            Color32::from_rgb(72, 156, 242)
-        }
+        "PNG" | "JPG" | "JPEG" | "JFIF" | "JPE" | "GIF" | "BMP" | "WEBP" | "TIF" | "TIFF"
+        | "ICO" | "SVG" | "AVIF" | "HEIC" | "HEIF" | "QOI" => Color32::from_rgb(72, 156, 242),
         "PDF" => Color32::from_rgb(238, 86, 86),
         "ZIP" | "RAR" | "7Z" | "TAR" | "GZ" => Color32::from_rgb(240, 163, 64),
         "FIG" | "SKETCH" | "XD" => Color32::from_rgb(168, 102, 240),
         "DOC" | "DOCX" | "RTF" => Color32::from_rgb(72, 140, 236),
         "XLS" | "XLSX" | "CSV" => Color32::from_rgb(64, 194, 142),
         "PPT" | "PPTX" => Color32::from_rgb(244, 128, 66),
-        "MP3" | "WAV" | "FLAC" | "M4A" | "OGG" => Color32::from_rgb(236, 96, 164),
-        "MP4" | "MKV" | "AVI" | "MOV" | "WEBM" => Color32::from_rgb(142, 112, 242),
+        "MP3" | "WAV" | "FLAC" | "M4A" | "OGG" | "OPUS" | "APE" => Color32::from_rgb(236, 96, 164),
+        "MP4" | "MKV" | "AVI" | "MOV" | "WEBM" | "MPG" | "MPEG" | "3GP" => {
+            Color32::from_rgb(142, 112, 242)
+        }
         "RS" | "PY" | "JS" | "TS" | "TSX" | "JSX" | "JSON" | "TOML" | "YAML" | "YML"
         | "XML" | "HTML" | "CSS" | "C" | "CPP" | "H" | "HPP" | "GO" | "JAVA" | "SH" => {
             Color32::from_rgb(60, 190, 214)
@@ -401,14 +406,36 @@ fn probe_file_cached(cache: &mut HashMap<String, FileProbe>, path: &str) -> File
     p
 }
 
-fn decode_thumb(path: &str) -> Result<egui::ColorImage, String> {
+/// 简单平均色（跳过透明像素），作为等比缩放留白区的底色。
+fn average_color(img: &image::RgbaImage) -> Color32 {
+    let (mut total, mut r, mut g, mut b) = (0_u64, 0_u64, 0_u64, 0_u64);
+    for px in img.pixels() {
+        if px.0[3] < 128 {
+            continue;
+        }
+        r += px.0[0] as u64;
+        g += px.0[1] as u64;
+        b += px.0[2] as u64;
+        total += 1;
+    }
+    if total == 0 {
+        Color32::from_rgb(128, 128, 128)
+    } else {
+        Color32::from_rgb((r / total) as u8, (g / total) as u8, (b / total) as u8)
+    }
+}
+
+fn decode_thumb(path: &str) -> Result<(egui::ColorImage, Color32), String> {
     let meta = std::fs::metadata(path).map_err(|_| "文件不存在".to_string())?;
     if meta.len() > 80 * 1024 * 1024 {
         return Err("图片过大".into());
     }
-    let img = image::open(path)
+    // 按字节内容猜格式（load_from_memory），不赌文件扩展名（与 panel_fan 同口径）。
+    let bytes = std::fs::read(path).map_err(|_| "图片读取失败".to_string())?;
+    let img = image::load_from_memory(&bytes)
         .map_err(|_| "图片加载失败".to_string())?
         .to_rgba8();
+    let dom = average_color(&img);
     let (w, h) = img.dimensions();
     let max_side = 256u32;
     let thumb = if w > max_side || h > max_side {
@@ -419,24 +446,28 @@ fn decode_thumb(path: &str) -> Result<egui::ColorImage, String> {
     } else {
         img
     };
-    Ok(egui::ColorImage::from_rgba_unmultiplied(
-        [thumb.width() as usize, thumb.height() as usize],
-        thumb.as_raw(),
+    Ok((
+        egui::ColorImage::from_rgba_unmultiplied(
+            [thumb.width() as usize, thumb.height() as usize],
+            thumb.as_raw(),
+        ),
+        dom,
     ))
 }
 
-fn cover_uv(tex_w: f32, tex_h: f32, box_w: f32, box_h: f32) -> Rect {
-    let ta = (tex_w / tex_h.max(1.0)).max(0.0001);
-    let ba = (box_w / box_h.max(1.0)).max(0.0001);
-    if ta > ba {
-        let span = (ba / ta).clamp(0.0001, 1.0);
-        let u0 = (1.0 - span) * 0.5;
-        Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(u0 + span, 1.0))
-    } else {
-        let span = (ta / ba).clamp(0.0001, 1.0);
-        let v0 = (1.0 - span) * 0.5;
-        Rect::from_min_max(Pos2::new(0.0, v0), Pos2::new(1.0, v0 + span))
+/// 等比 contain：返回纹理在 (x, y, w, h) 盒内的居中绘制盒（2026-12-26 替换 cover 裁切）。
+fn contain_box(x: f32, y: f32, w: f32, h: f32, tex_w: f32, tex_h: f32) -> (f32, f32, f32, f32) {
+    if tex_w <= 0.0 || tex_h <= 0.0 || w <= 1.0 || h <= 1.0 {
+        return (x, y, w, h);
     }
+    let aspect = (tex_w / tex_h).max(0.0001);
+    let box_aspect = (w / h).max(0.0001);
+    let (iw, ih) = if aspect > box_aspect {
+        (w, w / aspect)
+    } else {
+        (h * aspect, h)
+    };
+    (x + (w - iw) * 0.5, y + (h - ih) * 0.5, iw, ih)
 }
 
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -592,12 +623,23 @@ fn draw_visual(
         ContentKind::Image => {
             let mut drew = false;
             if let Some(path) = &data.image_path {
-                if let Some(ThumbEntry::Ready(tex)) = thumbs.lookup(path) {
+                if let Some(ThumbEntry::Ready(tex, dom)) = thumbs.lookup(path) {
                     let size = tex.resolution();
                     let (tw, th) = (size[0] as f32, size[1] as f32);
                     if tw > 0.0 && th > 0.0 {
-                        let uv = cover_uv(tw, th, rect.width(), rect.height());
-                        paint_rounded_tex(painter, rect, radius, tex, uv, Color32::WHITE);
+                        // 等比完整显示（2026-12-26）：主色铺底，宽图不再只看到中间
+                        painter.rect_filled(rect, CornerRadius::same(radius as u8), *dom);
+                        let (ix, iy, iw, ih) =
+                            contain_box(rect.left(), rect.top(), rect.width(), rect.height(), tw, th);
+                        let ir = radius.min(iw * 0.5).min(ih * 0.5);
+                        paint_rounded_tex(
+                            painter,
+                            Rect::from_min_size(Pos2::new(ix, iy), Vec2::new(iw, ih)),
+                            ir,
+                            tex,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
                         drew = true;
                     }
                 }
@@ -644,18 +686,26 @@ fn draw_visual(
                 .filter(|p| is_image_ext(&file_ext_upper(p)))
                 .and_then(|p| thumbs.lookup(p))
                 .and_then(|e| match e {
-                    ThumbEntry::Ready(tex) => Some(tex),
+                    ThumbEntry::Ready(tex, dom) => Some((tex, *dom)),
                     _ => None,
                 });
-            if let Some(tex) = image_thumb {
+            if let Some((tex, dom)) = image_thumb {
                 let size = tex.resolution();
                 let (tw, th) = (size[0] as f32, size[1] as f32);
-                let uv = if tw > 0.0 && th > 0.0 {
-                    cover_uv(tw, th, rect.width(), rect.height())
-                } else {
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
-                };
-                paint_rounded_tex(painter, rect, radius, tex, uv, Color32::WHITE);
+                painter.rect_filled(rect, CornerRadius::same(radius as u8), dom);
+                if tw > 0.0 && th > 0.0 {
+                    let (ix, iy, iw, ih) =
+                        contain_box(rect.left(), rect.top(), rect.width(), rect.height(), tw, th);
+                    let ir = radius.min(iw * 0.5).min(ih * 0.5);
+                    paint_rounded_tex(
+                        painter,
+                        Rect::from_min_size(Pos2::new(ix, iy), Vec2::new(iw, ih)),
+                        ir,
+                        tex,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
                 let badge = if first_ext.is_empty() {
                     "IMG".to_string()
                 } else {
@@ -1288,7 +1338,7 @@ fn draw_history_row(
                                     status = reason.clone();
                                     status_danger = true;
                                 }
-                                Some(ThumbEntry::Ready(_)) => status = "PNG 图片".into(),
+                                Some(ThumbEntry::Ready(_, _)) => status = "PNG 图片".into(),
                                 None => status = "正在加载缩略图…".into(),
                             }
                         }

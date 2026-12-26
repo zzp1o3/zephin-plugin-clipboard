@@ -14,7 +14,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui::epaint::{RectShape, TextShape};
@@ -46,14 +46,26 @@ use crate::models::ContentKind;
 // ── 扇形几何常量（对齐设计稿）
 const COMPACT_W: f32 = 164.0;
 const COMPACT_H: f32 = 34.0;
+/// 默认展开卡尺寸（Link / File 等沿用设计稿原值；各类型的分档见 `card_metrics`）
 const ACTIVE_W: f32 = 354.0;
 const ACTIVE_H: f32 = 118.0;
+/// 展开卡/预览卡的尺寸上界。窗口包络矩形按这个最大档固定覆盖，
+/// 切类型/预览展开全程不重调 SetWindowRgn（防撕裂铁律，见 fan_envelope 注释）。
+const MAX_EXPANDED_W: f32 = 430.0;
+const MAX_EXPANDED_H: f32 = 200.0;
+const MAX_PREVIEW_W: f32 = 460.0;
+const MAX_PREVIEW_H: f32 = 310.0;
+/// dwell 预览：选中停稳超过该时长自动原位放大成大预览卡（2026-12-26 用户定）
+const DWELL_DELAY_SECS: f64 = 2.5;
+/// 预览展开时相邻紧凑条沿角度让位的度数
+const YIELD_DEG: f32 = 7.0;
 const PER_ANGLE_DEG: f32 = 19.5;
 const RADIUS_BASE: f32 = 18.0;
 const RADIUS_STEP: f32 = 3.2;
 const ACTIVE_LIFT: f32 = 14.0;
 const SHOW_RANGE: f32 = 3.82;
-const REACH: f32 = 392.0;
+/// 展开方向翻转阈值（预览卡最大 460 宽 + 半径 + 留白）
+const REACH: f32 = 500.0;
 const OPEN_ANIM: f32 = 0.16;
 /// 面板原点跟随光标的时间常数（越大越快，1/34 ≈ 29ms）
 const FOLLOW_RATE: f32 = 34.0;
@@ -169,6 +181,10 @@ enum TextSubtype {
     Link,
     Color,
     Code,
+    /// JSON（整段文本能被 serde_json 解析才判定，展开卡/预览美化缩进展示）
+    Json,
+    /// Markdown（标题/代码围栏/列表等结构线索；本轮只做识别与排版，不做真渲染）
+    Markdown,
     Table,
 }
 
@@ -182,7 +198,8 @@ struct FileProbe {
 #[derive(Clone)]
 enum ThumbState {
     Loading,
-    Ready(TextureHandle),
+    /// 纹理 + 主色（等比缩放留白底色）
+    Ready(TextureHandle, Color32),
     Failed(String),
 }
 
@@ -298,26 +315,31 @@ fn file_ext_upper(path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 「可解码图片」扩展名（决定是否请求缩略图）。清单必须与 Cargo.toml 里
+/// image crate 启用的解码特性一致；SVG/AVIF/HEIC 等 image 解不了的
+/// 不进这里（否则白读一次文件必然失败），展示样式见 `ext_color`/`file_badge_meta`。
 fn is_image_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_uppercase().as_str(),
-        "PNG" | "JPG" | "JPEG" | "GIF" | "BMP" | "WEBP" | "ICO" | "SVG"
+        "PNG" | "JPG" | "JPEG" | "JFIF" | "JPE" | "GIF" | "BMP" | "WEBP" | "TIF" | "TIFF"
+            | "ICO"
     )
 }
 
 fn ext_color(ext: &str) -> Color32 {
     match ext.to_ascii_uppercase().as_str() {
-        "PNG" | "JPG" | "JPEG" | "GIF" | "BMP" | "WEBP" | "SVG" | "ICO" => {
-            Color32::from_rgb(72, 156, 242)
-        }
+        "PNG" | "JPG" | "JPEG" | "JFIF" | "JPE" | "GIF" | "BMP" | "WEBP" | "TIF" | "TIFF"
+        | "ICO" | "SVG" | "AVIF" | "HEIC" | "HEIF" | "QOI" => Color32::from_rgb(72, 156, 242),
         "PDF" => Color32::from_rgb(238, 86, 86),
         "ZIP" | "RAR" | "7Z" | "TAR" | "GZ" => Color32::from_rgb(240, 163, 64),
         "FIG" | "SKETCH" | "XD" => Color32::from_rgb(168, 102, 240),
         "DOC" | "DOCX" | "RTF" => Color32::from_rgb(72, 140, 236),
         "XLS" | "XLSX" | "CSV" => Color32::from_rgb(64, 194, 142),
         "PPT" | "PPTX" => Color32::from_rgb(244, 128, 66),
-        "MP3" | "WAV" | "FLAC" | "M4A" | "OGG" => Color32::from_rgb(236, 96, 164),
-        "MP4" | "MKV" | "AVI" | "MOV" | "WEBM" => Color32::from_rgb(142, 112, 242),
+        "MP3" | "WAV" | "FLAC" | "M4A" | "OGG" | "OPUS" | "APE" => Color32::from_rgb(236, 96, 164),
+        "MP4" | "MKV" | "AVI" | "MOV" | "WEBM" | "MPG" | "MPEG" | "3GP" => {
+            Color32::from_rgb(142, 112, 242)
+        }
         "RS" | "PY" | "JS" | "TS" | "TSX" | "JSX" | "JSON" | "TOML" | "YAML" | "YML"
         | "XML" | "HTML" | "CSS" | "C" | "CPP" | "H" | "HPP" | "GO" | "JAVA" | "SH" => {
             Color32::from_rgb(60, 190, 214)
@@ -339,35 +361,149 @@ fn extract_domain(url: &str) -> Option<String> {
     Some(host.to_string())
 }
 
+/// 代码判定改为评分制（2026-12-26）：旧实现"含 return / => 等任一关键词即代码"，
+/// 普通散文带一个 return 就被误判。现在需要结构信号（行尾标点 / 缩进 / 关键词种类）同时命中。
 fn looks_like_code(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() {
         return false;
     }
+    let lines: Vec<&str> = t.lines().filter(|l| !l.trim().is_empty()).collect();
+    let n = lines.len().max(1) as f32;
+    // 单行：只认强信号（完整的语句形态）
+    if lines.len() == 1 {
+        let s = lines[0];
+        if s.len() > 400 {
+            return false;
+        }
+        const STRONG: &[&str] = &[
+            "fn ", "def ", "class ", "function ", "#include", "console.log", "printf(",
+            "println!", "SELECT ", "=>", "::", "->", ");", "();", "\");",
+        ];
+        if STRONG.iter().any(|k| s.contains(k)) {
+            return true;
+        }
+        // JSON 解析失败的花括号包裹（{not json} 这类）仍按代码展示
+        return (s.starts_with('{') && s.ends_with('}'))
+            || (s.starts_with('[') && s.ends_with(']'));
+    }
+    let mut score = 0_i32;
+    // 行尾代码标点（; { } 或 K&R 花括号）
+    let punct = lines
+        .iter()
+        .filter(|l| {
+            let s = l.trim_end();
+            s.ends_with(';') || s.ends_with('{') || s.ends_with('}')
+        })
+        .count();
+    if punct as f32 / n >= 0.34 {
+        score += 2;
+    }
+    // 统一缩进
+    let indented = lines
+        .iter()
+        .filter(|l| l.starts_with("  ") || l.starts_with('\t'))
+        .count();
+    if indented >= 2 && indented as f32 / n >= 0.25 {
+        score += 1;
+    }
+    // 关键词种类数
+    const KW: &[&str] = &[
+        "fn ", "def ", "class ", "func ", "function ", "import ", "package ", "const ",
+        "let ", "var ", "public ", "private ", "static ", "void ", "#include", "using ",
+        "SELECT ", "console.log", "printf(", "println!", "elif", "endif", "=>", "->",
+        "::", "&&", "||", "==", "!=", "+=",
+    ];
+    let kw_hits = KW.iter().filter(|k| t.contains(**k)).count();
+    if kw_hits >= 3 {
+        score += 2;
+    } else if kw_hits >= 1 && (punct >= 2 || indented >= 2) {
+        score += 1;
+    }
+    // 整体花括号/方括号包裹（JSON 已在更早分支解析判定）
     if (t.starts_with('{') && t.ends_with('}'))
         || (t.starts_with('[') && t.ends_with(']'))
     {
-        return true;
+        score += 1;
     }
-    let needles = [
-        "fn ",
-        "def ",
-        "class ",
-        "import ",
-        "const ",
-        "let ",
-        "var ",
-        "function ",
-        "#include",
-        "SELECT ",
-        "console.log",
-        "return ",
-        "=>",
-        ";\n",
-        "() {",
-        "</",
-    ];
-    needles.iter().any(|n| text.contains(n))
+    score >= 3
+}
+
+/// Markdown 结构线索：ATX 标题、代码围栏、列表项 + 链接/强调组合。
+fn looks_like_markdown(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let mut fence = false;
+    let mut heading = 0_usize;
+    let mut list_item = 0_usize;
+    let mut link = 0_usize;
+    for line in t.lines() {
+        let l = line.trim_start();
+        if l.starts_with("```") {
+            fence = true;
+        }
+        if l.starts_with("# ") || l.starts_with("## ") || l.starts_with("### ") {
+            heading += 1;
+        }
+        if l.starts_with("- ") || l.starts_with("* ") || l.starts_with("+ ") {
+            list_item += 1;
+        }
+        if l.contains("](") {
+            link += 1;
+        }
+    }
+    heading >= 1 || fence || (list_item >= 2 && (link >= 1 || heading >= 1))
+}
+
+/// JSON 判定：整段能被 serde_json 解析才认（128KB 上限防大负载卡判定）。
+fn json_parse_ok(text: &str) -> bool {
+    let t = text.trim();
+    if !(t.starts_with('{') || t.starts_with('[')) || t.len() > 128 * 1024 {
+        return false;
+    }
+    serde_json::from_str::<Value>(t).is_ok()
+}
+
+/// JSON 卡展示文本：美化缩进（一次性计算后按 id 缓存，见 FanPanelApp.json_cache）。
+fn json_display_text(row: &ClipRow) -> String {
+    let t = row.full_text.trim();
+    match serde_json::from_str::<Value>(t) {
+        Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| t.to_string()),
+        Err(_) => t.to_string(),
+    }
+}
+
+/// 无文件名时的语言猜测（只做提示性高亮，猜不中回落纯文本单色）。
+fn guess_syntax_name(text: &str) -> &'static str {
+    let t = text.trim_start();
+    if t.starts_with("<!DOCTYPE") || t.starts_with("<html") {
+        return "HTML";
+    }
+    if t.starts_with("<?xml") {
+        return "XML";
+    }
+    let has = |n: &str| t.contains(n);
+    if has("fn ") && (has("let ") || has("impl ") || has("->")) {
+        return "Rust";
+    }
+    if (has("def ") || has("self.")) && (has(":\n") || has("):") || has(":")) && !has(";") {
+        return "Python";
+    }
+    if (has("const ") || has("let ")) && (has("=>") || has("function") || has("async ")) {
+        return "JavaScript";
+    }
+    if has("public ") && (has("class ") || has("void ")) {
+        return "Java";
+    }
+    if has("#include") || has("std::") {
+        return "C++";
+    }
+    if (has("SELECT ") || has("select ")) && (has(" FROM ") || has(" from ")) {
+        return "SQL";
+    }
+    "Plain Text"
 }
 
 fn detect_subtype(row: &ClipRow) -> TextSubtype {
@@ -389,6 +525,12 @@ fn detect_subtype(row: &ClipRow) -> TextSubtype {
     {
         return TextSubtype::Link;
     }
+    if json_parse_ok(text) {
+        return TextSubtype::Json;
+    }
+    if looks_like_markdown(text) {
+        return TextSubtype::Markdown;
+    }
     let lines = non_empty_lines(text, 8);
     if lines.len() >= 2 {
         let tab_rows = lines.iter().filter(|l| l.matches('\t').count() >= 1).count();
@@ -409,7 +551,8 @@ fn detect_subtype(row: &ClipRow) -> TextSubtype {
     TextSubtype::Text
 }
 
-fn parse_table(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
+/// 解析 tab/逗号分隔表格，max_rows 为含表头的最大行数。
+fn parse_table(text: &str, max_rows: usize) -> (Vec<String>, Vec<Vec<String>>) {
     let mut rows: Vec<Vec<String>> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -424,7 +567,7 @@ fn parse_table(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
         if cells.len() >= 2 {
             rows.push(cells);
         }
-        if rows.len() >= 4 {
+        if rows.len() >= max_rows.max(1) {
             break;
         }
     }
@@ -435,11 +578,128 @@ fn parse_table(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
     (headers, rows)
 }
 
+/// 行数上限放宽到 6（2026-12-26 适配重做）：实际绘制时按卡片高度裁掉放不下的行，
+/// 文本列高度由 CardMetrics 分档决定，不再全局硬顶 3 行。
 fn finish_card(title: String, mut lines: Vec<CardLine>) -> CardText {
-    lines.truncate(3);
+    lines.truncate(6);
     CardText {
         title: single_line(&title),
         lines,
+    }
+}
+
+/// 展开卡/预览卡的尺寸分档。卡片尺寸按类型（图片再按宽高比）分档而不是全局一套，
+/// 窗口包络按最大档固定覆盖（MAX_EXPANDED / MAX_PREVIEW），切换类型时区域不变。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CardMetrics {
+    active_w: f32,
+    active_h: f32,
+    preview_w: f32,
+    preview_h: f32,
+}
+
+fn image_aspect(row: &ClipRow) -> f32 {
+    if row.image_w > 0 && row.image_h > 0 {
+        (row.image_w as f32 / row.image_h as f32).clamp(0.2, 8.0)
+    } else {
+        1.0
+    }
+}
+
+fn card_metrics(row: &ClipRow, subtype: TextSubtype) -> CardMetrics {
+    match row.kind {
+        ContentKind::Image => {
+            let aspect = image_aspect(row);
+            // 宽图加宽、竖图加高、方图居中；预览档为大图 + 底部信息条
+            let (ew, eh) = if aspect >= 1.5 {
+                (430.0, 176.0)
+            } else if aspect <= 0.75 {
+                (300.0, 200.0)
+            } else {
+                (360.0, 186.0)
+            };
+            let (pw, ph) = if aspect >= 1.5 {
+                (460.0, 292.0)
+            } else if aspect <= 0.75 {
+                (300.0, 310.0)
+            } else {
+                (390.0, 302.0)
+            };
+            CardMetrics {
+                active_w: ew,
+                active_h: eh,
+                preview_w: pw,
+                preview_h: ph,
+            }
+        }
+        ContentKind::File => {
+            if row.paths.len() > 1 {
+                CardMetrics {
+                    active_w: 360.0,
+                    active_h: 132.0,
+                    preview_w: 400.0,
+                    preview_h: 190.0,
+                }
+            } else {
+                CardMetrics {
+                    active_w: 360.0,
+                    active_h: 126.0,
+                    preview_w: 390.0,
+                    preview_h: 176.0,
+                }
+            }
+        }
+        ContentKind::RichText => CardMetrics {
+            active_w: 384.0,
+            active_h: 150.0,
+            preview_w: 420.0,
+            preview_h: 240.0,
+        },
+        ContentKind::Text => match subtype {
+            TextSubtype::Code | TextSubtype::Json => CardMetrics {
+                active_w: 400.0,
+                active_h: 182.0,
+                preview_w: 430.0,
+                preview_h: 292.0,
+            },
+            TextSubtype::Table => CardMetrics {
+                active_w: 404.0,
+                active_h: 186.0,
+                preview_w: 432.0,
+                preview_h: 294.0,
+            },
+            TextSubtype::Markdown => CardMetrics {
+                active_w: 384.0,
+                active_h: 152.0,
+                preview_w: 420.0,
+                preview_h: 244.0,
+            },
+            TextSubtype::Color => CardMetrics {
+                active_w: 330.0,
+                active_h: 138.0,
+                preview_w: 360.0,
+                preview_h: 186.0,
+            },
+            TextSubtype::Link => CardMetrics {
+                active_w: 354.0,
+                active_h: 118.0,
+                preview_w: 400.0,
+                preview_h: 150.0,
+            },
+            TextSubtype::Text => CardMetrics {
+                active_w: 384.0,
+                active_h: 150.0,
+                preview_w: 420.0,
+                preview_h: 240.0,
+            },
+            // Text kind 下不会出现 Rich（detect 只给 RichText kind），补齐穷尽性
+            TextSubtype::Rich => CardMetrics {
+                active_w: 384.0,
+                active_h: 150.0,
+                preview_w: 420.0,
+                preview_h: 240.0,
+            },
+        },
     }
 }
 
@@ -622,7 +882,7 @@ fn build_card_text(
                 finish_card(format!("颜色 {hex}"), lines)
             }
             TextSubtype::Table => {
-                let (headers, rows) = parse_table(&row.full_text);
+                let (headers, rows) = parse_table(&row.full_text, 3);
                 let cols = headers
                     .len()
                     .max(rows.iter().map(Vec::len).max().unwrap_or(0));
@@ -640,6 +900,43 @@ fn build_card_text(
                         tone: LineTone::Normal,
                     });
                 }
+                lines.push(meta);
+                finish_card(title, lines)
+            }
+            TextSubtype::Json => {
+                let content = non_empty_lines(&row.full_text, 4);
+                let total = row.full_text.lines().count().max(1);
+                let mut lines: Vec<CardLine> = content
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .map(|text| CardLine {
+                        text,
+                        tone: LineTone::Normal,
+                    })
+                    .collect();
+                lines.push(meta);
+                finish_card(format!("JSON · {total} 行"), lines)
+            }
+            TextSubtype::Markdown => {
+                let content = non_empty_lines(&row.full_text, 4);
+                let title = content
+                    .first()
+                    .map(|l| {
+                        let stripped = l.trim_start_matches('#').trim();
+                        single_line(if stripped.is_empty() { l } else { stripped })
+                    })
+                    .unwrap_or_else(|| "Markdown".into());
+                let mut lines: Vec<CardLine> = content
+                    .iter()
+                    .skip(1)
+                    .take(3)
+                    .cloned()
+                    .map(|text| CardLine {
+                        text,
+                        tone: LineTone::Normal,
+                    })
+                    .collect();
                 lines.push(meta);
                 finish_card(title, lines)
             }
@@ -774,15 +1071,42 @@ fn probe_file(path: &str) -> FileProbe {
     }
 }
 
-/// 后台线程解码缩略图（最长边 512，避免把大图整幅塞进 UI 线程）。
-fn load_thumb_image(path: &str) -> Result<egui::ColorImage, String> {
+/// 简单平均色（跳过透明像素），作为等比缩放留白区的底色（2026-12-26 定）。
+fn average_color(img: &image::RgbaImage) -> Color32 {
+    let (mut total, mut r, mut g, mut b) = (0_u64, 0_u64, 0_u64, 0_u64);
+    for px in img.pixels() {
+        if px.0[3] < 128 {
+            continue;
+        }
+        r += px.0[0] as u64;
+        g += px.0[1] as u64;
+        b += px.0[2] as u64;
+        total += 1;
+    }
+    if total == 0 {
+        Color32::from_rgb(128, 128, 128)
+    } else {
+        Color32::from_rgb(
+            (r / total) as u8,
+            (g / total) as u8,
+            (b / total) as u8,
+        )
+    }
+}
+
+/// 后台线程解码缩略图（最长边 512，避免把大图整幅塞进 UI 线程），同时返回主色。
+fn load_thumb_image(path: &str) -> Result<(egui::ColorImage, Color32), String> {
     let meta = std::fs::metadata(path).map_err(|_| "文件不存在".to_string())?;
     if meta.len() > 80 * 1024 * 1024 {
         return Err("图片过大".into());
     }
-    let img = image::open(path)
+    // 按字节内容猜格式（load_from_memory），不赌文件扩展名——
+    // 扩展名与实际格式不符或清单外扩展名（如 .jfif）也能正确解码。
+    let bytes = std::fs::read(path).map_err(|_| "图片读取失败".to_string())?;
+    let img = image::load_from_memory(&bytes)
         .map_err(|_| "图片加载失败".to_string())?
         .to_rgba8();
+    let dom = average_color(&img);
     let (w, h) = img.dimensions();
     let max_side = 512u32;
     let thumb = if w > max_side || h > max_side {
@@ -793,9 +1117,12 @@ fn load_thumb_image(path: &str) -> Result<egui::ColorImage, String> {
     } else {
         img
     };
-    Ok(egui::ColorImage::from_rgba_unmultiplied(
-        [thumb.width() as usize, thumb.height() as usize],
-        thumb.as_raw(),
+    Ok((
+        egui::ColorImage::from_rgba_unmultiplied(
+            [thumb.width() as usize, thumb.height() as usize],
+            thumb.as_raw(),
+        ),
+        dom,
     ))
 }
 
@@ -949,6 +1276,8 @@ fn kind_base_color(row: &ClipRow, subtype: TextSubtype) -> Color32 {
                 .map(|(c, _)| c)
                 .unwrap_or(Color32::from_rgb(240, 96, 110)),
             TextSubtype::Code => Color32::from_rgb(156, 125, 245),
+            TextSubtype::Json => Color32::from_rgb(64, 186, 160),
+            TextSubtype::Markdown => Color32::from_rgb(146, 142, 242),
             TextSubtype::Table => Color32::from_rgb(64, 194, 142),
             _ => Color32::from_rgb(108, 168, 232),
         },
@@ -1044,6 +1373,7 @@ fn selected_index(current: f32, count: usize) -> Option<usize> {
     Some(r as usize)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_slot(
     index: usize,
     count: usize,
@@ -1051,6 +1381,11 @@ fn compute_slot(
     origin: Pos2,
     side: f32,
     appear: f32,
+    metrics: CardMetrics,
+    // 该卡片的预览展开量（0..1；只有 preview_index 对应的卡片 >0）
+    preview: f32,
+    // 全局预览量（驱动相邻卡让位，与 preview 可不同）
+    yield_push: f32,
 ) -> Option<Slot> {
     let d = wrap_delta(index, current, count);
     let abs_d = d.abs();
@@ -1060,13 +1395,21 @@ fn compute_slot(
     }
     let active = (-(d / 0.56).powi(2)).exp();
     let dark_t = (abs_d / 3.0).clamp(0.0, 1.0);
-    let raw_angle = d.signum() * abs_d.powf(1.03) * PER_ANGLE_DEG.to_radians();
+    // 预览让位：峰在 |d|≈1 的相邻卡沿角度向外推，靠近中心/远端衰减到 0
+    let yield_w = (-((abs_d - 1.0_f32) / 0.8).powi(2)).exp() * (abs_d * 1.4).clamp(0.0, 1.0);
+    let raw_angle = d.signum() * abs_d.powf(1.03) * PER_ANGLE_DEG.to_radians()
+        + d.signum() * YIELD_DEG.to_radians() * yield_w * yield_push.clamp(0.0, 1.0);
     let rot = raw_angle * side;
     let start_radius = RADIUS_BASE + abs_d * RADIUS_STEP + active * ACTIVE_LIFT;
     let appear = appear.clamp(0.0, 1.0);
     let appear_radius = start_radius * (0.64 + 0.36 * ease_out_back(appear));
-    let width = COMPACT_W - dark_t * 8.0 + active * (ACTIVE_W - COMPACT_W);
-    let height = COMPACT_H + active * (ACTIVE_H - COMPACT_H) - (1.0 - edge_fade) * 4.0;
+    // 尺寸：紧凑 → 类型展开档 → 预览档（preview 只在选中卡生效，乘 active 防中途错配撑大）
+    let width = COMPACT_W - dark_t * 8.0
+        + active * (metrics.active_w - COMPACT_W)
+        + preview.clamp(0.0, 1.0) * active * (metrics.preview_w - metrics.active_w);
+    let height = COMPACT_H + active * (metrics.active_h - COMPACT_H)
+        + preview.clamp(0.0, 1.0) * active * (metrics.preview_h - metrics.active_h)
+        - (1.0 - edge_fade) * 4.0;
     let along = appear_radius + width * 0.5;
     let (sin, cos) = rot.sin_cos();
     let lift_dir = Vec2::new(cos * side, sin * side);
@@ -1202,18 +1545,20 @@ fn paint_label_centered(
     paint_galley_centered(painter, slot, cx, cy, galley, color, 0.0);
 }
 
-fn cover_uv(tex_w: f32, tex_h: f32, box_w: f32, box_h: f32) -> Rect {
-    let ta = (tex_w / tex_h.max(1.0)).max(0.0001);
-    let ba = (box_w / box_h.max(1.0)).max(0.0001);
-    if ta > ba {
-        let span = (ba / ta).clamp(0.0001, 1.0);
-        let u0 = (1.0 - span) * 0.5;
-        Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(u0 + span, 1.0))
-    } else {
-        let span = (ta / ba).clamp(0.0001, 1.0);
-        let v0 = (1.0 - span) * 0.5;
-        Rect::from_min_max(Pos2::new(0.0, v0), Pos2::new(1.0, v0 + span))
+/// 等比 contain：返回纹理在 (x, y, w, h) 盒内的居中绘制盒（宽不裁剪、高不裁剪）。
+/// 2026-12-26 替换旧的 cover_uv 裁切口径——宽图不再只看到中间部分。
+fn contain_box(x: f32, y: f32, w: f32, h: f32, tex_w: f32, tex_h: f32) -> (f32, f32, f32, f32) {
+    if tex_w <= 0.0 || tex_h <= 0.0 || w <= 1.0 || h <= 1.0 {
+        return (x, y, w, h);
     }
+    let aspect = (tex_w / tex_h).max(0.0001);
+    let box_aspect = (w / h).max(0.0001);
+    let (iw, ih) = if aspect > box_aspect {
+        (w, w / aspect)
+    } else {
+        (h * aspect, h)
+    };
+    (x + (w - iw) * 0.5, y + (h - ih) * 0.5, iw, ih)
 }
 
 fn paint_tex_rect(
@@ -1241,7 +1586,8 @@ fn paint_tex_rect(
     );
 }
 
-fn paint_cover_tex(
+/// 等比贴图：主色铺满整盒做留白底，图片等比居中其上（不再裁切）。
+fn paint_contain_tex(
     painter: &Painter,
     slot: &Slot,
     x: f32,
@@ -1250,6 +1596,7 @@ fn paint_cover_tex(
     h: f32,
     radius: f32,
     tex: &TextureHandle,
+    dom: Color32,
     opacity: f32,
     stroke: Stroke,
 ) {
@@ -1258,8 +1605,23 @@ fn paint_cover_tex(
     if tw <= 0.0 || th <= 0.0 {
         return;
     }
-    let uv = cover_uv(tw, th, w, h);
-    paint_tex_rect(painter, slot, x, y, w, h, radius, tex, uv, opacity, stroke);
+    let (ix, iy, iw, ih) = contain_box(x, y, w, h, tw, th);
+    let inner_radius = radius.min(iw * 0.5).min(ih * 0.5);
+    // 主色留白（只填 image 盒与绘制盒之间的差值区域，直接整盒铺底最省图元）
+    paint_rect(painter, slot, x, y, w, h, radius, fade(dom, opacity), Stroke::NONE);
+    paint_tex_rect(
+        painter,
+        slot,
+        ix,
+        iy,
+        iw,
+        ih,
+        inner_radius,
+        tex,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        opacity,
+        stroke,
+    );
 }
 
 // ───────────────────────────── 视觉融合 helper（2026-12-17 三次视觉升级）
@@ -1463,7 +1825,10 @@ fn paint_quote_bar(
 }
 
 fn is_video_ext(ext: &str) -> bool {
-    matches!(ext, "MP4" | "MKV" | "AVI" | "MOV" | "WEBM" | "M4V" | "FLV" | "WMV")
+    matches!(
+        ext,
+        "MP4" | "MKV" | "AVI" | "MOV" | "WEBM" | "M4V" | "FLV" | "WMV" | "MPG" | "MPEG" | "3GP"
+    )
 }
 
 /// 文件类型徽章元数据：扩展名 → (类型小字, 是否压缩包)。
@@ -1478,14 +1843,114 @@ fn file_badge_meta(ext: &str) -> (&'static str, bool) {
         "PPT" | "PPTX" | "KEY" | "ODP" => ("SLIDES", false),
         "FIG" | "PSD" | "AI" | "SKETCH" | "XD" | "EPS" | "SVG" => ("DESIGN", false),
         "EXE" | "MSI" | "APK" | "IPA" | "APP" | "DEB" | "RPM" | "BIN" => ("APP", false),
-        "MP4" | "MKV" | "AVI" | "MOV" | "WEBM" => ("VIDEO", false),
+        "MP4" | "MKV" | "AVI" | "MOV" | "WEBM" | "MPG" | "MPEG" | "3GP" => ("VIDEO", false),
         "MD" | "MARKDOWN" => ("MARKDOWN", false),
-        "MP3" | "WAV" | "FLAC" | "M4A" | "OGG" => ("AUDIO", false),
+        "MP3" | "WAV" | "FLAC" | "M4A" | "OGG" | "OPUS" | "APE" => ("AUDIO", false),
         "RS" | "PY" | "JS" | "TS" | "TSX" | "JSON" | "TOML" | "YAML" | "YML" | "XML"
         | "HTML" | "CSS" | "C" | "CPP" | "H" | "GO" | "JAVA" | "SH" => ("CODE", false),
-        "PNG" | "JPG" | "JPEG" | "GIF" | "BMP" | "WEBP" | "ICO" => ("IMAGE", false),
+        "PNG" | "JPG" | "JPEG" | "JFIF" | "JPE" | "GIF" | "BMP" | "WEBP" | "TIF" | "TIFF"
+        | "ICO" | "AVIF" | "HEIC" | "HEIF" | "QOI" => ("IMAGE", false),
         _ => ("FILE", false),
     }
+}
+
+// ───────────────────────────── 语法高亮（syntect，2026-12-26 新增）
+
+struct SynRuntime {
+    ss: syntect::parsing::SyntaxSet,
+    theme: syntect::highlighting::Theme,
+}
+
+/// 语法集与主题只加载一次（首次约几十 ms，后台无关 UI；面板进程短生命周期可接受）。
+fn syn_runtime() -> &'static SynRuntime {
+    static RT: OnceLock<SynRuntime> = OnceLock::new();
+    RT.get_or_init(|| SynRuntime {
+        ss: syntect::parsing::SyntaxSet::load_defaults_newlines(),
+        theme: syntect::highlighting::ThemeSet::load_defaults()
+            .themes
+            .remove("base16-ocean.dark")
+            .unwrap_or_default(),
+    })
+}
+
+fn syntax_for(lang: &str) -> &'static syntect::parsing::SyntaxReference {
+    let rt = syn_runtime();
+    rt.ss
+        .find_syntax_by_name(lang)
+        .or_else(|| rt.ss.find_syntax_by_token(lang))
+        .unwrap_or_else(|| rt.ss.find_syntax_plain_text())
+}
+
+/// 超长单行截断（压缩 JSON 之类的一行可能上百 KB，layout 前先剪）。
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// 按行高亮（跨行状态连续，块注释/字符串能正确接续），返回每行 galley。
+fn highlighted_code_lines(
+    painter: &Painter,
+    lines: &[String],
+    lang: &str,
+    mono: &FontId,
+    max_w: f32,
+    opacity: f32,
+) -> Vec<std::sync::Arc<egui::Galley>> {
+    let rt = syn_runtime();
+    let syntax = syntax_for(lang);
+    let mut hl = syntect::easy::HighlightLines::new(syntax, &rt.theme);
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let clipped = clip_chars(line, 400);
+        let mut job = LayoutJob::default();
+        job.wrap = TextWrapping {
+            max_width: max_w.max(4.0),
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        job.break_on_newline = false;
+        let mut appended = false;
+        // newlines 语法集要求带换行喂入；末尾换行不参与排版
+        let fed = format!("{clipped}\n");
+        if let Ok(spans) = hl.highlight_line(&fed, &rt.ss) {
+            for (style, text) in spans {
+                let text = text.trim_end_matches('\n');
+                if text.is_empty() {
+                    continue;
+                }
+                let fg = style.foreground;
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: mono.clone(),
+                        color: fade(Color32::from_rgb(fg.r, fg.g, fg.b), opacity),
+                        ..Default::default()
+                    },
+                );
+                appended = true;
+            }
+        }
+        if !appended {
+            job.append(
+                clipped.as_str(),
+                0.0,
+                TextFormat {
+                    font_id: mono.clone(),
+                    color: fade(Color32::from_rgb(200, 205, 216), opacity),
+                    ..Default::default()
+                },
+            );
+        }
+        out.push(painter.layout_job(job));
+    }
+    out
 }
 
 // ───────────────────────────── 卡片渲染
@@ -1631,6 +2096,34 @@ fn draw_type_icon(
                 poly(&[(0.07, -0.19), (0.23, 0.0), (0.07, 0.19)]);
                 poly(&[(0.13, -0.24), (-0.13, 0.24)]);
             }
+            TextSubtype::Json => {
+                // 花括号：JSON 结构
+                poly(&[
+                    (-0.10, -0.26),
+                    (-0.20, -0.26),
+                    (-0.20, -0.08),
+                    (-0.28, 0.0),
+                    (-0.20, 0.08),
+                    (-0.20, 0.26),
+                    (-0.10, 0.26),
+                ]);
+                poly(&[
+                    (0.10, -0.26),
+                    (0.20, -0.26),
+                    (0.20, -0.08),
+                    (0.28, 0.0),
+                    (0.20, 0.08),
+                    (0.20, 0.26),
+                    (0.10, 0.26),
+                ]);
+            }
+            TextSubtype::Markdown => {
+                // 标题条 + 列表点：Markdown 结构
+                poly(&[(-0.26, -0.20), (0.26, -0.20)]);
+                poly(&[(-0.26, -0.02), (0.10, -0.02)]);
+                painter.circle_filled(p(-0.22, 0.18), (s * 0.05).max(1.2), fg);
+                poly(&[(-0.10, 0.18), (0.26, 0.18)]);
+            }
             TextSubtype::Table => {
                 let x0 = cx - 0.27 * s;
                 let y0 = cy - 0.25 * s;
@@ -1712,6 +2205,54 @@ fn fill_tile(
     }
 }
 
+/// 紧凑条类型短标签（角标化类型标识，替代过去的纯色点）。
+fn compact_chip(row: &ClipRow, subtype: TextSubtype) -> String {
+    match row.kind {
+        ContentKind::Image => {
+            let ext = row
+                .image_path
+                .as_deref()
+                .map(file_ext_upper)
+                .unwrap_or_default();
+            if ext.is_empty() {
+                "IMG".to_string()
+            } else {
+                ext.chars().take(4).collect()
+            }
+        }
+        ContentKind::File => {
+            let ext = row
+                .paths
+                .first()
+                .map(|p| file_ext_upper(p))
+                .unwrap_or_default();
+            if ext.is_empty() {
+                "FILE".to_string()
+            } else {
+                ext.chars().take(4).collect()
+            }
+        }
+        ContentKind::RichText => "RICH".to_string(),
+        ContentKind::Text => match subtype {
+            TextSubtype::Link => "URL".to_string(),
+            TextSubtype::Color => "HEX".to_string(),
+            TextSubtype::Table => {
+                if row.full_text.contains('\t') {
+                    "TSV".to_string()
+                } else {
+                    "CSV".to_string()
+                }
+            }
+            TextSubtype::Code => "CODE".to_string(),
+            TextSubtype::Json => "JSON".to_string(),
+            TextSubtype::Markdown => "MD".to_string(),
+            TextSubtype::Text => "TXT".to_string(),
+            TextSubtype::Rich => "RICH".to_string(),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_compact_content(
     painter: &Painter,
     slot: &Slot,
@@ -1721,75 +2262,48 @@ fn draw_compact_content(
     thumbs: &HashMap<String, ThumbState>,
     opacity: f32,
     hover_t: f32,
+    number: Option<usize>,
 ) {
     if opacity <= 0.002 {
         return;
     }
     let h = slot.height;
     let pad = 8.0_f32;
-    let tile_w = 26.0_f32;
-    let tile_h = 26.0_f32;
-    let tile_y = (h - tile_h) * 0.5;
     let base = kind_base_color(row, subtype);
     let hover_t = hover_t.clamp(0.0, 1.0);
 
-    if row.kind == ContentKind::Image {
-        let ready = row
-            .image_path
+    // 图片：等比缩略图（宽图块宽可扩到 44，条高不变；2026-12-26 去除 cover 裁切）
+    let is_image = row.kind == ContentKind::Image;
+    let tile_w = if is_image && image_aspect(row) > 1.4 { 44.0 } else { 26.0 };
+    let tile_h = 26.0_f32;
+    let tile_y = (h - tile_h) * 0.5;
+
+    let ready = if is_image {
+        row.image_path
             .as_ref()
             .and_then(|p| thumbs.get(p))
             .and_then(|s| match s {
-                ThumbState::Ready(tex) => Some(tex),
+                ThumbState::Ready(tex, dom) => Some((tex, *dom)),
                 _ => None,
-            });
-        if let Some(tex) = ready {
-            fill_tile(
-                painter,
-                slot,
-                pad,
-                tile_y,
-                tile_w,
-                tile_h,
-                7.5,
-                fade(style.neutral_tile_bg(), opacity),
-                Stroke::new(1.0, style.tile_stroke(opacity)),
-            );
-            paint_cover_tex(
-                painter,
-                slot,
-                pad,
-                tile_y,
-                tile_w,
-                tile_h,
-                7.5,
-                tex,
-                opacity,
-                Stroke::new(1.0, style.tile_stroke(opacity)),
-            );
-        } else {
-            fill_tile(
-                painter,
-                slot,
-                pad,
-                tile_y,
-                tile_w,
-                tile_h,
-                7.5,
-                fade(mix(style.tile_bg(base), base, 0.05 * hover_t), opacity),
-                Stroke::new(1.0, style.tile_stroke(opacity)),
-            );
-            draw_type_icon(
-                painter,
-                slot,
-                pad + tile_w * 0.5,
-                tile_y + tile_h * 0.5,
-                tile_w * 0.78,
-                row,
-                subtype,
-                style,
-                opacity,
-            );
-        }
+            })
+    } else {
+        None
+    };
+
+    if let Some((tex, dom)) = ready {
+        paint_contain_tex(
+            painter,
+            slot,
+            pad,
+            tile_y,
+            tile_w,
+            tile_h,
+            7.5,
+            tex,
+            dom,
+            opacity,
+            Stroke::new(1.0, style.tile_stroke(opacity)),
+        );
     } else if subtype == TextSubtype::Color && row.kind == ContentKind::Text {
         let (color, _) = parse_color_value(&row.full_text)
             .unwrap_or((Color32::from_rgb(240, 96, 110), String::new()));
@@ -1833,7 +2347,7 @@ fn draw_compact_content(
             slot,
             pad + tile_w * 0.5,
             tile_y + tile_h * 0.5,
-            tile_w * 0.80,
+            if is_image { tile_w * 0.78 } else { tile_w * 0.80 },
             row,
             subtype,
             style,
@@ -1841,8 +2355,40 @@ fn draw_compact_content(
         );
     }
 
+    // 类型短标签 chip
+    let chip = compact_chip(row, subtype);
+    let chip_font = FontId::new(7.5, FontFamily::Monospace);
+    let chip_galley = painter.layout_no_wrap(
+        chip.clone(),
+        chip_font,
+        fade(style.tile_fg(base), opacity),
+    );
+    let chip_w = (chip_galley.size().x + 8.0).max(20.0);
+    let chip_h = 13.0_f32;
+    let chip_x = pad + tile_w + 6.0;
+    let chip_y = (h - chip_h) * 0.5;
+    paint_rect(
+        painter,
+        slot,
+        chip_x,
+        chip_y,
+        chip_w,
+        chip_h,
+        4.0,
+        fade(mix(style.tile_bg(base), base, 0.16), opacity * 0.92),
+        Stroke::new(1.0, style.tile_stroke(opacity * 0.8)),
+    );
+    paint_galley(
+        painter,
+        slot,
+        chip_x + (chip_w - chip_galley.size().x) * 0.5,
+        chip_y + (chip_h - chip_galley.size().y) * 0.5,
+        chip_galley,
+        fade(style.tile_fg(base), opacity),
+    );
+
     let title = compact_title(row, subtype);
-    let tx = pad + tile_w + 9.0;
+    let tx = chip_x + chip_w + 6.0;
     let max_w = (slot.width - tx - 10.0).max(12.0);
     let color = fade(style.compact_title(slot.active, hover_t), opacity);
     let galley = layout_ellipsis(
@@ -1854,6 +2400,19 @@ fn draw_compact_content(
     );
     let gh = galley.size().y;
     paint_galley(painter, slot, tx, (h - gh) * 0.5, galley, color);
+
+    // 数字直选角标：最近 1-9 条在左上角显示数字徽章（按数字=选中，空格粘贴）
+    if let Some(n) = number.filter(|n| *n <= 9) {
+        let c = slot.map(10.0, 4.0);
+        painter.circle_filled(c, 7.5, fade(style.pal.accent, opacity));
+        painter.circle_stroke(c, 7.5, Stroke::new(1.0, fade(Color32::WHITE, 0.55 * opacity)));
+        let g = painter.layout_no_wrap(
+            n.to_string(),
+            FontId::new(8.5, FontFamily::Monospace),
+            fade(Color32::WHITE, opacity),
+        );
+        paint_galley_centered(painter, slot, 10.0, 4.0, g, fade(Color32::WHITE, opacity), 0.0);
+    }
 }
 
 fn compact_title(row: &ClipRow, subtype: TextSubtype) -> String {
@@ -1897,6 +2456,18 @@ fn compact_title(row: &ClipRow, subtype: TextSubtype) -> String {
                 .map(|(_, hex)| format!("颜色 {hex}"))
                 .unwrap_or_else(|| "颜色".into()),
             TextSubtype::Table => "表格".into(),
+            TextSubtype::Json => {
+                let total = row.full_text.lines().count().max(1);
+                format!("JSON · {total} 行")
+            }
+            TextSubtype::Markdown => {
+                let first = non_empty_lines(&row.full_text, 1)
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Markdown".into());
+                let stripped = first.trim_start_matches('#').trim();
+                single_line(if stripped.is_empty() { &first } else { stripped })
+            }
             TextSubtype::Code => {
                 let first = non_empty_lines(&row.full_text, 1)
                     .first()
@@ -1915,7 +2486,68 @@ fn compact_title(row: &ClipRow, subtype: TextSubtype) -> String {
     }
 }
 
+/// 展开卡/预览卡分派（2026-12-26 适配重做）：
+/// - 文本/富文本/Markdown → 全卡 prose；表格 → 全卡 mini 表格（6 列 × 至多 6 行）；
+/// - 代码/JSON → 全卡编辑器（syntect 高亮，行数随卡片高度）；
+/// - 图片 → 等比相框（宽高比决定卡片分档），预览档整幅大图 + 信息条；
+/// - 文件/链接/颜色 → 视觉区（随卡片宽度自适应）+ 文本列。
+#[allow(clippy::too_many_arguments)]
 fn draw_expanded_content(
+    painter: &Painter,
+    slot: &Slot,
+    row: &ClipRow,
+    subtype: TextSubtype,
+    style: &FanStyle,
+    file_meta: &HashMap<String, FileProbe>,
+    thumbs: &HashMap<String, ThumbState>,
+    json_text: Option<&str>,
+    opacity: f32,
+) {
+    if opacity <= 0.002 {
+        return;
+    }
+    match row.kind {
+        ContentKind::Image => {
+            draw_image_card(painter, slot, row, subtype, style, file_meta, thumbs, opacity);
+        }
+        ContentKind::File => {
+            draw_two_column_card(
+                painter,
+                slot,
+                row,
+                subtype,
+                style,
+                file_meta,
+                thumbs,
+                opacity,
+            );
+        }
+        ContentKind::RichText | ContentKind::Text => match subtype {
+            TextSubtype::Table => draw_table_card(painter, slot, row, style, opacity),
+            TextSubtype::Code | TextSubtype::Json => {
+                draw_code_card(painter, slot, row, subtype, style, json_text, opacity)
+            }
+            TextSubtype::Link | TextSubtype::Color => {
+                draw_two_column_card(
+                    painter,
+                    slot,
+                    row,
+                    subtype,
+                    style,
+                    file_meta,
+                    thumbs,
+                    opacity,
+                );
+            }
+            _ => draw_prose_card(painter, slot, row, subtype, style, opacity),
+        },
+    }
+}
+
+/// 两栏卡：左视觉区（随卡片宽度自适应）+ 分隔竖线 + 信息文本列。
+/// 文件 / 链接 / 颜色三类走这个布局。
+#[allow(clippy::too_many_arguments)]
+fn draw_two_column_card(
     painter: &Painter,
     slot: &Slot,
     row: &ClipRow,
@@ -1925,40 +2557,18 @@ fn draw_expanded_content(
     thumbs: &HashMap<String, ThumbState>,
     opacity: f32,
 ) {
-    if opacity <= 0.002 {
-        return;
-    }
-    // 参考视觉 §5/§6/§7：纯文本 / 富文本 / 表格走全卡布局（引用竖条 + 真实内容 / mini 表格）
-    match row.kind {
-        ContentKind::Text if subtype == TextSubtype::Table => {
-            draw_table_card(painter, slot, row, style, opacity);
-            return;
-        }
-        ContentKind::Text if subtype == TextSubtype::Text => {
-            draw_prose_card(painter, slot, row, subtype, style, opacity);
-            return;
-        }
-        ContentKind::RichText => {
-            draw_prose_card(painter, slot, row, subtype, style, opacity);
-            return;
-        }
-        _ => {}
-    }
     let pad_l = 10.0_f32;
     let pad_t = 10.0_f32;
     let pad_r = 14.0_f32;
-    let pad_b = 10.0_f32;
-    let inner_h = (slot.height - pad_t - pad_b).max(10.0);
-    let vis_w = 112.0_f32;
-    let vis_h = inner_h;
-
+    let inner_h = (slot.height - pad_t - 10.0).max(10.0);
+    let vis_w = if slot.width >= 380.0 { 140.0 } else { 112.0 };
     draw_active_visual(
         painter,
         slot,
         pad_l,
         pad_t,
         vis_w,
-        vis_h,
+        inner_h,
         row,
         subtype,
         style,
@@ -1966,7 +2576,6 @@ fn draw_expanded_content(
         thumbs,
         opacity,
     );
-
     let text_x = pad_l + vis_w + 12.0;
     let text_w = (slot.width - text_x - pad_r).max(12.0);
     if text_w < 20.0 {
@@ -1980,6 +2589,36 @@ fn draw_expanded_content(
         ],
         Stroke::new(1.0, fade(style.separator(), opacity)),
     );
+    draw_text_column(
+        painter,
+        slot,
+        text_x,
+        pad_t,
+        text_w,
+        inner_h,
+        row,
+        subtype,
+        file_meta,
+        style,
+        opacity,
+    );
+}
+
+/// 视觉区右侧的文本列（标题 + 按高度自适应的行数，整体垂直居中）。
+#[allow(clippy::too_many_arguments)]
+fn draw_text_column(
+    painter: &Painter,
+    slot: &Slot,
+    x: f32,
+    y0: f32,
+    col_w: f32,
+    col_h: f32,
+    row: &ClipRow,
+    subtype: TextSubtype,
+    file_meta: &HashMap<String, FileProbe>,
+    style: &FanStyle,
+    opacity: f32,
+) {
     let card = build_card_text(row, subtype, file_meta);
     let title_color = fade(style.pal.text, opacity);
     let body_font = FontId::proportional(11.3);
@@ -1988,17 +2627,27 @@ fn draw_expanded_content(
         &card.title,
         FontId::proportional(14.5),
         title_color,
-        text_w,
+        col_w,
     );
-    let mut line_galleys = Vec::new();
-    for line in card.lines.iter().take(3) {
-        let color = fade(style.line_color(line.tone), opacity);
-        let galley = layout_ellipsis(painter, &line.text, body_font.clone(), color, text_w);
-        line_galleys.push((galley, color));
-    }
     let title_h = title_galley.size().y;
     let line_gap = 3.5_f32;
     let title_gap = 5.0_f32;
+    let avail = (col_h - title_h - title_gap).max(0.0);
+    let mut line_galleys: Vec<(std::sync::Arc<egui::Galley>, Color32)> = Vec::new();
+    let mut used = 0.0_f32;
+    for line in card.lines.iter() {
+        let color = fade(style.line_color(line.tone), opacity);
+        let galley = layout_ellipsis(painter, &line.text, body_font.clone(), color, col_w);
+        let step = galley.size().y + line_gap;
+        if !line_galleys.is_empty() && used + step > avail {
+            break;
+        }
+        used += step;
+        line_galleys.push((galley, color));
+        if line_galleys.len() >= 6 {
+            break;
+        }
+    }
     let lines_h: f32 = line_galleys
         .iter()
         .map(|(g, _)| g.size().y)
@@ -2010,13 +2659,393 @@ fn draw_expanded_content(
         } else {
             title_gap + lines_h
         };
-    let mut y = pad_t + ((inner_h - total_h) * 0.5).max(0.0);
-    paint_galley(painter, slot, text_x, y, title_galley, title_color);
+    let mut y = y0 + ((col_h - total_h) * 0.5).max(0.0);
+    paint_galley(painter, slot, x, y, title_galley, title_color);
     y += title_h + title_gap;
     for (galley, color) in line_galleys {
         let gh = galley.size().y;
-        paint_galley(painter, slot, text_x, y, galley, color);
+        paint_galley(painter, slot, x, y, galley, color);
         y += gh + line_gap;
+    }
+}
+
+/// 图片卡：等比完整显示（白边相框 + 主色留白），不再裁切。
+/// 展开档 = 等比相框 + 信息文本列；预览档（高 ≥236）= 整幅大图 + 底部信息条。
+#[allow(clippy::too_many_arguments)]
+fn draw_image_card(
+    painter: &Painter,
+    slot: &Slot,
+    row: &ClipRow,
+    subtype: TextSubtype,
+    style: &FanStyle,
+    file_meta: &HashMap<String, FileProbe>,
+    thumbs: &HashMap<String, ThumbState>,
+    opacity: f32,
+) {
+    let w = slot.width;
+    let h = slot.height;
+    let thumb_state = row
+        .image_path
+        .as_ref()
+        .map(|p| thumbs.get(p).unwrap_or(&ThumbState::Loading));
+    let Some(ThumbState::Ready(tex, dom)) = thumb_state else {
+        // 加载 / 失败 / 无路径：图标 + 状态文案居中（失败时保留"空格仍可粘贴"提示）
+        draw_type_icon(
+            painter,
+            slot,
+            w * 0.5,
+            h * 0.34,
+            30.0,
+            row,
+            subtype,
+            style,
+            opacity * 0.7,
+        );
+        let (label, color, hint) = match thumb_state {
+            Some(ThumbState::Failed(reason)) => (reason.clone(), style.pal.danger, true),
+            Some(ThumbState::Loading) => ("加载预览…".to_string(), style.pal.muted, false),
+            _ => ("无图片预览".to_string(), style.pal.muted, false),
+        };
+        paint_label_centered(
+            painter,
+            slot,
+            w * 0.5,
+            h * 0.56,
+            &label,
+            FontId::proportional(10.5),
+            fade(color, opacity),
+            w - 20.0,
+        );
+        if hint {
+            paint_label_centered(
+                painter,
+                slot,
+                w * 0.5,
+                h * 0.70,
+                "空格仍可粘贴",
+                FontId::proportional(9.0),
+                fade(style.pal.muted, opacity),
+                w - 20.0,
+            );
+        }
+        return;
+    };
+    let size = tex.resolution();
+    let (tw, th) = (size[0] as f32, size[1] as f32);
+    let preview = h >= 236.0;
+    let ext = row
+        .image_path
+        .as_ref()
+        .map(|p| {
+            let ext = file_ext_upper(p);
+            if ext.is_empty() { "PNG".to_string() } else { ext }
+        })
+        .unwrap_or_else(|| "PNG".into());
+    if preview {
+        // 预览档：整幅大图相框 + 底部信息条
+        let pad = 12.0_f32;
+        let meta_h = 28.0_f32;
+        let area_w = (w - pad * 2.0 - 6.0).max(20.0);
+        let area_h = (h - pad * 2.0 - meta_h - 6.0).max(20.0);
+        let (ix, iy, iw, ih) = contain_box(
+            w * 0.5 - area_w * 0.5 + 3.0,
+            pad + 3.0,
+            area_w,
+            area_h,
+            tw,
+            th,
+        );
+        let st_cx = ix + iw * 0.5;
+        let st_cy = iy + ih * 0.5;
+        paint_rect_at(
+            painter,
+            slot,
+            st_cx,
+            st_cy + 4.0,
+            iw + 8.0,
+            ih + 8.0,
+            12.0,
+            fade(style.projection(), opacity),
+            Stroke::NONE,
+            0.0,
+        );
+        paint_rect_at(
+            painter,
+            slot,
+            st_cx,
+            st_cy,
+            iw + 5.0,
+            ih + 5.0,
+            10.0,
+            fade(Color32::WHITE, 0.94 * opacity),
+            Stroke::new(1.0, style.tile_stroke(opacity)),
+            0.0,
+        );
+        paint_contain_tex(painter, slot, ix, iy, iw, ih, 7.0, tex, *dom, opacity, Stroke::NONE);
+        paint_gloss_triangle(painter, slot, ix, iy, iw, ih * 0.4, style.gloss_alpha(), opacity);
+        draw_pill_label(
+            painter,
+            slot,
+            ix + 21.0,
+            iy + ih - 11.0,
+            46.0,
+            &ext,
+            FontId::new(8.5, FontFamily::Proportional),
+            fade(Color32::WHITE, opacity),
+            rgba(0, 0, 0, 0.60),
+            Stroke::NONE,
+            opacity,
+        );
+        let dims = if row.image_w > 0 && row.image_h > 0 {
+            format!("{} × {}", row.image_w, row.image_h)
+        } else {
+            String::new()
+        };
+        let sz = row
+            .image_path
+            .as_ref()
+            .and_then(|p| file_meta.get(p))
+            .filter(|p| p.exists)
+            .map(|p| format_file_size(p.len))
+            .unwrap_or_default();
+        let mut meta_parts: Vec<String> = Vec::new();
+        if !dims.is_empty() {
+            meta_parts.push(dims);
+        }
+        if !sz.is_empty() {
+            meta_parts.push(sz);
+        }
+        let meta = meta_line(row);
+        if !meta.is_empty() {
+            meta_parts.push(meta);
+        }
+        let meta_g = layout_ellipsis(
+            painter,
+            &meta_parts.join(" · "),
+            FontId::proportional(10.0),
+            fade(style.pal.muted, opacity),
+            w - pad * 2.0,
+        );
+        paint_galley(
+            painter,
+            slot,
+            w * 0.5 - meta_g.size().x * 0.5,
+            h - meta_h + 2.0,
+            meta_g,
+            fade(style.pal.muted, opacity),
+        );
+    } else {
+        // 展开档：等比相框 + 信息文本列（视觉区宽随卡片分档变化）
+        let pad_l = 10.0_f32;
+        let pad_t = 10.0_f32;
+        let pad_r = 14.0_f32;
+        let inner_h = (h - pad_t - 10.0).max(10.0);
+        let vis_w = (w - 206.0).clamp(96.0, 240.0);
+        let (ix, iy, iw, ih) = contain_box(
+            pad_l + 3.0,
+            pad_t + 3.0,
+            (vis_w - 6.0).max(20.0),
+            (inner_h - 6.0).max(20.0),
+            tw,
+            th,
+        );
+        let st_cx = ix + iw * 0.5;
+        let st_cy = iy + ih * 0.5;
+        paint_rect_at(
+            painter,
+            slot,
+            st_cx,
+            st_cy + 4.5,
+            iw + 8.0,
+            ih + 8.0,
+            10.0,
+            fade(style.projection(), opacity),
+            Stroke::NONE,
+            0.0,
+        );
+        paint_rect_at(
+            painter,
+            slot,
+            st_cx,
+            st_cy,
+            iw + 5.0,
+            ih + 5.0,
+            9.0,
+            fade(Color32::WHITE, 0.94 * opacity),
+            Stroke::new(1.0, style.tile_stroke(opacity)),
+            0.0,
+        );
+        paint_contain_tex(painter, slot, ix, iy, iw, ih, 7.0, tex, *dom, opacity, Stroke::NONE);
+        paint_gloss_triangle(painter, slot, ix, iy, iw, ih * 0.45, style.gloss_alpha(), opacity);
+        draw_pill_label(
+            painter,
+            slot,
+            ix + 21.0,
+            iy + ih - 11.0,
+            46.0,
+            &ext,
+            FontId::new(8.5, FontFamily::Proportional),
+            fade(Color32::WHITE, opacity),
+            rgba(0, 0, 0, 0.60),
+            Stroke::NONE,
+            opacity,
+        );
+        let text_x = pad_l + vis_w + 12.0;
+        let text_w = (w - text_x - pad_r).max(12.0);
+        if text_w < 20.0 {
+            return;
+        }
+        painter.line_segment(
+            [
+                slot.map(text_x - 6.0, pad_t + 3.0),
+                slot.map(text_x - 6.0, pad_t + inner_h - 3.0),
+            ],
+            Stroke::new(1.0, fade(style.separator(), opacity)),
+        );
+        draw_text_column(
+            painter,
+            slot,
+            text_x,
+            pad_t,
+            text_w,
+            inner_h,
+            row,
+            subtype,
+            file_meta,
+            style,
+            opacity,
+        );
+    }
+}
+
+/// 代码 / JSON 全卡编辑器：顶栏三点 + 行数标签，正文 syntect 高亮（行数随卡片高度），
+/// 预览档（高 ≥240）底部附来源信息条。
+#[allow(clippy::too_many_arguments)]
+fn draw_code_card(
+    painter: &Painter,
+    slot: &Slot,
+    row: &ClipRow,
+    subtype: TextSubtype,
+    style: &FanStyle,
+    json_text: Option<&str>,
+    opacity: f32,
+) {
+    let w = slot.width;
+    let h = slot.height;
+    let base = kind_base_color(row, subtype);
+    let bg = if style.dark {
+        Color32::from_rgb(15, 14, 22)
+    } else {
+        Color32::from_rgb(26, 24, 36)
+    };
+    paint_rect(
+        painter,
+        slot,
+        0.0,
+        0.0,
+        w,
+        h,
+        13.0,
+        fade(bg, opacity),
+        Stroke::new(1.0, style.tile_stroke(opacity)),
+    );
+    let dots = [
+        Color32::from_rgb(236, 106, 94),
+        Color32::from_rgb(236, 184, 88),
+        Color32::from_rgb(98, 196, 118),
+    ];
+    for (i, c) in dots.iter().enumerate() {
+        painter.circle_filled(
+            slot.map(14.0 + i as f32 * 8.0, 12.0),
+            2.3,
+            fade(*c, opacity * 0.82),
+        );
+    }
+    let body_src = match subtype {
+        TextSubtype::Json => json_text.unwrap_or(&row.full_text).to_string(),
+        _ => row.full_text.clone(),
+    };
+    let raw_lines: Vec<String> = body_src
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .skip_while(|l| l.trim().is_empty())
+        .collect();
+    let label = match subtype {
+        TextSubtype::Json => format!("JSON · {} 行", raw_lines.len().max(1)),
+        _ => format!("{} 行", raw_lines.len().max(1)),
+    };
+    let label_color = fade(mix(base, Color32::WHITE, 0.42), opacity * 0.85);
+    let label_g = painter.layout_no_wrap(label, FontId::new(8.5, FontFamily::Monospace), label_color);
+    paint_galley(
+        painter,
+        slot,
+        w - 12.0 - label_g.size().x,
+        8.0,
+        label_g,
+        label_color,
+    );
+    painter.line_segment(
+        [slot.map(8.0, 21.0), slot.map(w - 8.0, 21.0)],
+        Stroke::new(1.0, rgba(255, 255, 255, 0.07 * opacity)),
+    );
+    let mono_size = if h >= 240.0 { 10.0 } else { 8.8 };
+    let mono = FontId::new(mono_size, FontFamily::Monospace);
+    let meta_h = if h >= 240.0 { 26.0 } else { 0.0 };
+    let body_top = 26.0_f32;
+    let body_bottom = h - meta_h - 8.0;
+    if raw_lines.is_empty() {
+        for i in 0..4 {
+            paint_rect(
+                painter,
+                slot,
+                10.0,
+                27.0 + i as f32 * 14.0,
+                (w - 22.0) * (0.72 - i as f32 * 0.10),
+                4.5,
+                2.2,
+                rgba(255, 255, 255, 0.13 * opacity),
+                Stroke::NONE,
+            );
+        }
+        return;
+    }
+    let probe = painter.layout_no_wrap("Mg".to_string(), mono.clone(), Color32::WHITE);
+    let adv = probe.size().y + 2.0;
+    let max_lines = (((body_bottom - body_top) / adv).floor() as usize).clamp(1, 18);
+    let lines: Vec<String> = raw_lines.iter().take(max_lines).cloned().collect();
+    let lang = match subtype {
+        TextSubtype::Json => "JSON",
+        _ => guess_syntax_name(&row.full_text),
+    };
+    let number_color = fade(mix(base, Color32::WHITE, 0.28), opacity * 0.62);
+    let code_x = 30.0_f32;
+    let max_w = (w - code_x - 10.0).max(20.0);
+    let galleys = highlighted_code_lines(painter, &lines, lang, &mono, max_w, opacity);
+    let mut y = body_top;
+    for (i, g) in galleys.iter().enumerate() {
+        if y + g.size().y > body_bottom {
+            break;
+        }
+        let num = format!("{:02}", i + 1);
+        let num_g = painter.layout_no_wrap(num, mono.clone(), number_color);
+        paint_galley(painter, slot, 8.0, y, num_g, number_color);
+        paint_galley(painter, slot, code_x, y, g.clone(), Color32::WHITE);
+        y += adv;
+    }
+    if meta_h > 0.0 {
+        let meta_g = painter.layout_no_wrap(
+            meta_line(row),
+            FontId::proportional(9.5),
+            fade(style.pal.muted, opacity),
+        );
+        paint_galley(
+            painter,
+            slot,
+            14.0,
+            h - 18.0,
+            meta_g,
+            fade(style.pal.muted, opacity),
+        );
     }
 }
 
@@ -2065,8 +3094,9 @@ fn paint_visual_panel(
     );
 }
 
-/// 参考视觉 §5/§6：纯文本/富文本全卡布局——左渐变引用竖条 + 标题/字数 + 真实摘要 + 来源。
+/// 参考视觉 §5/§6：纯文本/富文本/Markdown 全卡布局——左渐变引用竖条 + 标题/字数 + 真实摘要 + 来源。
 /// 内容块整体垂直居中：单行文本不会出现"标题贴顶、来源贴底、中间空洞"的散架布局。
+/// 2026-12-26：正文行数随卡片高度自适应（展开 ~4 行，预览档最多 9 行）。
 fn draw_prose_card(
     painter: &Painter,
     slot: &Slot,
@@ -2078,23 +3108,31 @@ fn draw_prose_card(
     let w = slot.width;
     let h = slot.height;
     let base = kind_base_color(row, subtype);
-    let content = non_empty_lines(&row.full_text, 3);
+    let content = non_empty_lines(&row.full_text, 10);
     if content.is_empty() {
         return;
     }
     let is_rich = subtype == TextSubtype::Rich;
-    let bar_w = if is_rich { 3.0 } else { 4.5 };
+    let is_md = subtype == TextSubtype::Markdown;
+    let bar_w = if is_rich {
+        3.0
+    } else if is_md {
+        3.5
+    } else {
+        4.5
+    };
     paint_quote_bar(painter, slot, 11.0, 15.0, h - 15.0, bar_w, base, opacity);
     let tx = 25.0_f32;
     let title_font = FontId::proportional(if is_rich { 14.5 } else { 14.0 });
     let title_color = fade(style.pal.text, opacity);
-    let title_g = layout_ellipsis(
-        painter,
-        &single_line(&content[0]),
-        title_font,
-        title_color,
-        w - tx - 64.0,
-    );
+    let title_text = if is_md {
+        let first = &content[0];
+        let stripped = first.trim_start_matches('#').trim();
+        single_line(if stripped.is_empty() { first } else { stripped })
+    } else {
+        single_line(&content[0])
+    };
+    let title_g = layout_ellipsis(painter, &title_text, title_font, title_color, w - tx - 64.0);
     let title_h = title_g.size().y;
     let muted_color = fade(style.pal.muted, opacity);
     let chars_g = if !is_rich && row.char_count > 0 {
@@ -2108,10 +3146,11 @@ fn draw_prose_card(
     };
     let body_font = FontId::proportional(11.3);
     let body_color = fade(style.line_color(LineTone::Normal), opacity);
+    let body_max = (((h - 78.0) / 20.5).floor() as usize).clamp(2, 9);
     let body_galleys: Vec<std::sync::Arc<egui::Galley>> = content
         .iter()
         .skip(1)
-        .take(2)
+        .take(body_max)
         .map(|line| layout_ellipsis(painter, line, body_font.clone(), body_color, w - tx - 16.0))
         .collect();
     let src_g = painter.layout_no_wrap(meta_line(row), FontId::proportional(10.0), muted_color);
@@ -2148,6 +3187,7 @@ fn draw_prose_card(
 }
 
 /// 参考视觉 §7：表格全卡布局——标题 + 真实 mini 表格（表头类型色染底 + 数据行 + 分隔线）。
+/// 2026-12-26：列扩到 6、数据行随卡片高度（最多 6 行）；滚轮被切卡占用，不做内部滚动。
 fn draw_table_card(
     painter: &Painter,
     slot: &Slot,
@@ -2156,12 +3196,14 @@ fn draw_table_card(
     opacity: f32,
 ) {
     let w = slot.width;
+    let h = slot.height;
     let base = kind_base_color(row, TextSubtype::Table);
-    let (headers, rows) = parse_table(&row.full_text);
+    let (headers, rows) = parse_table(&row.full_text, 7);
     let cols = headers
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0))
         .max(1);
+    let show_cols = cols.min(6);
     let title_color = fade(style.pal.text, opacity);
     let title_g = painter.layout_no_wrap(
         format!("表格 · {} 行 × {} 列", rows.len(), cols),
@@ -2169,9 +3211,15 @@ fn draw_table_card(
         title_color,
     );
     paint_galley(painter, slot, 14.0, 11.0, title_g, title_color);
+    let row_h = 21.0_f32;
+    let ty = 32.0_f32;
+    let avail = (h - ty - 8.0).max(row_h * 3.0);
+    let show_rows = ((avail / row_h).floor() as usize)
+        .saturating_sub(1)
+        .clamp(2, 6);
     let dim_color = fade(style.pal.muted, opacity);
     let dim_g = painter.layout_no_wrap(
-        format!("{}×{} 预览", rows.len().min(3), cols.min(3)),
+        format!("{}×{} 预览", rows.len().min(show_rows), cols.min(show_cols)),
         FontId::new(9.5, FontFamily::Monospace),
         dim_color,
     );
@@ -2179,10 +3227,7 @@ fn draw_table_card(
 
     let tx0 = 14.0_f32;
     let tw = w - 28.0;
-    let show_cols = cols.min(3);
     let cw = tw / show_cols as f32;
-    let row_h = 21.0_f32;
-    let ty = 34.0_f32;
     painter.add(
         RectShape::new(
             slot.rect(tx0, ty, tw, row_h),
@@ -2201,7 +3246,7 @@ fn draw_table_card(
     }
     let body_color = fade(style.line_color(LineTone::Normal), opacity);
     let sep = fade(style.separator(), opacity);
-    for r in 0..2usize {
+    for r in 0..show_rows {
         let ry = ty + row_h * (r as f32 + 1.0);
         painter.line_segment(
             [slot.map(tx0, ry), slot.map(tx0 + tw, ry)],
@@ -2216,14 +3261,14 @@ fn draw_table_card(
             paint_galley(painter, slot, tx0 + c as f32 * cw + 5.0, ry + 4.5, g, body_color);
         }
     }
-    let bottom = ty + row_h * 3.0;
+    let bottom = ty + row_h * (show_rows + 1) as f32;
     painter.line_segment(
         [slot.map(tx0, bottom), slot.map(tx0 + tw, bottom)],
         Stroke::new(1.0, sep),
     );
     painter.add(
         RectShape::stroke(
-            slot.rect(tx0, ty, tw, row_h * 3.0),
+            slot.rect(tx0, ty, tw, row_h * (show_rows + 1) as f32),
             cr(6.0),
             Stroke::new(1.0, sep),
             StrokeKind::Inside,
@@ -2285,203 +3330,7 @@ fn draw_active_visual(
 ) {
     let radius = 10.0_f32;
     let base = kind_base_color(row, subtype);
-    let tile_border = Stroke::new(1.0, style.tile_stroke(opacity));
     match row.kind {
-        ContentKind::Image => {
-            // 参考视觉 §1：窄托盘 + 破框立牌。立牌上下超出托盘但不出卡片矩形，
-            // 全部图元落在包络留白内；投影为单层实心（无模糊层，防撕裂回归）。
-            let tray_x = x + 6.0;
-            let tray_w = w - 12.0;
-            let tray_h = 60.0;
-            let tray_y = (h - tray_h) * 0.5;
-            paint_rect(
-                painter,
-                slot,
-                tray_x,
-                tray_y,
-                tray_w,
-                tray_h,
-                9.0,
-                fade(style.tray_bg(base), opacity),
-                Stroke::new(
-                    1.0,
-                    fade(base, (if style.dark { 0.48 } else { 0.30 }) * opacity),
-                ),
-            );
-            let tray_inner = slot.rect(
-                tray_x + 1.0,
-                tray_y + 1.0,
-                (tray_w - 2.0).max(0.0),
-                (tray_h - 2.0).max(0.0),
-            );
-            painter.add(
-                RectShape::stroke(
-                    tray_inner,
-                    cr(8.0),
-                    Stroke::new(1.0, rgba(255, 255, 255, (if style.dark { 0.05 } else { 0.30 }) * opacity)),
-                    StrokeKind::Inside,
-                )
-                .with_angle(slot.rot),
-            );
-            let thumb_state = row
-                .image_path
-                .as_ref()
-                .map(|p| thumbs.get(p).unwrap_or(&ThumbState::Loading));
-            match thumb_state {
-                Some(ThumbState::Ready(tex)) => {
-                    let st_w = 82.0_f32;
-                    let st_h = 90.0_f32;
-                    let st_cx = x + w * 0.5;
-                    let st_cy = y + h * 0.5;
-                    // 底部重投影（单层实心）
-                    paint_rect_at(
-                        painter,
-                        slot,
-                        st_cx,
-                        st_cy + 4.5,
-                        st_w + 3.0,
-                        st_h + 3.0,
-                        10.0,
-                        fade(style.projection(), opacity),
-                        Stroke::NONE,
-                        0.0,
-                    );
-                    // 白色高光边立牌
-                    paint_rect_at(
-                        painter,
-                        slot,
-                        st_cx,
-                        st_cy,
-                        st_w,
-                        st_h,
-                        9.0,
-                        fade(Color32::WHITE, 0.94 * opacity),
-                        Stroke::new(1.0, style.tile_stroke(opacity)),
-                        0.0,
-                    );
-                    // 封面（白边内缩 2.5）
-                    let ix = st_cx - st_w * 0.5 + 2.5;
-                    let iy = st_cy - st_h * 0.5 + 2.5;
-                    let iw = st_w - 5.0;
-                    let ih = st_h - 5.0;
-                    paint_cover_tex(painter, slot, ix, iy, iw, ih, 7.5, tex, opacity, Stroke::NONE);
-                    paint_gloss_triangle(painter, slot, ix, iy, iw, ih * 0.52, style.gloss_alpha(), opacity);
-                    // 立牌内左下扩展名角标
-                    let ext = row
-                        .image_path
-                        .as_ref()
-                        .map(|p| {
-                            let ext = file_ext_upper(p);
-                            if ext.is_empty() { "PNG".to_string() } else { ext }
-                        })
-                        .unwrap_or_else(|| "PNG".into());
-                    draw_pill_label(
-                        painter,
-                        slot,
-                        ix + 21.0,
-                        iy + ih - 11.0,
-                        46.0,
-                        &ext,
-                        FontId::new(8.5, FontFamily::Proportional),
-                        fade(Color32::WHITE, opacity),
-                        rgba(0, 0, 0, 0.60),
-                        Stroke::NONE,
-                        opacity,
-                    );
-                }
-                Some(ThumbState::Failed(reason)) => {
-                    draw_type_icon(
-                        painter,
-                        slot,
-                        x + w * 0.5,
-                        y + h * 0.38,
-                        26.0,
-                        row,
-                        subtype,
-                        style,
-                        opacity * 0.72,
-                    );
-                    let galley = layout_ellipsis(
-                        painter,
-                        reason,
-                        FontId::proportional(10.0),
-                        fade(style.pal.danger, opacity),
-                        w - 14.0,
-                    );
-                    paint_galley_centered(
-                        painter,
-                        slot,
-                        x + w * 0.5,
-                        y + h * 0.66,
-                        galley,
-                        fade(style.pal.danger, opacity),
-                        0.0,
-                    );
-                    let sub = layout_ellipsis(
-                        painter,
-                        "空格仍可粘贴",
-                        FontId::proportional(9.0),
-                        fade(style.pal.muted, opacity),
-                        w - 14.0,
-                    );
-                    paint_galley_centered(
-                        painter,
-                        slot,
-                        x + w * 0.5,
-                        y + h * 0.82,
-                        sub,
-                        fade(style.pal.muted, opacity),
-                        0.0,
-                    );
-                }
-                Some(ThumbState::Loading) => {
-                    draw_type_icon(
-                        painter,
-                        slot,
-                        x + w * 0.5,
-                        y + h * 0.40,
-                        26.0,
-                        row,
-                        subtype,
-                        style,
-                        opacity * 0.6,
-                    );
-                    paint_label_centered(
-                        painter,
-                        slot,
-                        x + w * 0.5,
-                        y + h * 0.69,
-                        "加载预览…",
-                        FontId::proportional(10.0),
-                        fade(style.pal.muted, opacity),
-                        w - 14.0,
-                    );
-                }
-                None => {
-                    draw_type_icon(
-                        painter,
-                        slot,
-                        x + w * 0.5,
-                        y + h * 0.40,
-                        26.0,
-                        row,
-                        subtype,
-                        style,
-                        opacity * 0.6,
-                    );
-                    paint_label_centered(
-                        painter,
-                        slot,
-                        x + w * 0.5,
-                        y + h * 0.69,
-                        "无图片预览",
-                        FontId::proportional(10.0),
-                        fade(style.pal.muted, opacity),
-                        w - 14.0,
-                    );
-                }
-            }
-        }
         ContentKind::File => {
             let first_path = row.paths.first().map(String::as_str);
             let first_ext = first_path.map(file_ext_upper).unwrap_or_default();
@@ -2491,7 +3340,7 @@ fn draw_active_visual(
                 .filter(|p| is_image_ext(&file_ext_upper(p)))
                 .and_then(|p| thumbs.get(p))
                 .and_then(|s| match s {
-                    ThumbState::Ready(tex) => Some(tex),
+                    ThumbState::Ready(tex, dom) => Some((tex, *dom)),
                     _ => None,
                 });
             let n = row.paths.len();
@@ -2580,8 +3429,20 @@ fn draw_active_visual(
                 } else {
                     first_ext.chars().take(4).collect::<String>()
                 };
-                if let Some(tex) = first_thumb {
-                    paint_cover_tex(painter, slot, ix, iy, iw, ih, 7.5, tex, opacity, Stroke::NONE);
+                if let Some((tex, dom)) = first_thumb {
+                    paint_contain_tex(
+                        painter,
+                        slot,
+                        ix,
+                        iy,
+                        iw,
+                        ih,
+                        7.5,
+                        tex,
+                        dom,
+                        opacity,
+                        Stroke::NONE,
+                    );
                     paint_gloss_triangle(
                         painter,
                         slot,
@@ -3026,193 +3887,7 @@ fn draw_active_visual(
                     opacity,
                 );
             }
-            TextSubtype::Code => {
-                let bg = if style.dark {
-                    Color32::from_rgb(15, 14, 22)
-                } else {
-                    Color32::from_rgb(26, 24, 36)
-                };
-                paint_rect(
-                    painter,
-                    slot,
-                    x,
-                    y,
-                    w,
-                    h,
-                    radius,
-                    fade(bg, opacity),
-                    tile_border,
-                );
-                // 编辑器顶栏三点
-                let dots = [
-                    Color32::from_rgb(236, 106, 94),
-                    Color32::from_rgb(236, 184, 88),
-                    Color32::from_rgb(98, 196, 118),
-                ];
-                for (i, c) in dots.iter().enumerate() {
-                    painter.circle_filled(
-                        slot.map(x + 12.0 + i as f32 * 8.0, y + 11.0),
-                        2.3,
-                        fade(*c, opacity * 0.82),
-                    );
-                }
-                painter.line_segment(
-                    [slot.map(x + 8.0, y + 19.0), slot.map(x + w - 8.0, y + 19.0)],
-                    Stroke::new(1.0, rgba(255, 255, 255, 0.07 * opacity)),
-                );
-                let content = non_empty_lines(&row.full_text, 6);
-                let mono = FontId::new(8.2, FontFamily::Monospace);
-                let number_color = fade(mix(base, Color32::WHITE, 0.28), opacity * 0.62);
-                let code_color = fade(mix(base, Color32::WHITE, 0.76), opacity);
-                let line_h = 13.2_f32;
-                let start_y = y + 23.0;
-                for (li, line_text) in content.iter().enumerate() {
-                    let ly = start_y + li as f32 * line_h;
-                    if ly + line_h > y + h - 4.0 {
-                        break;
-                    }
-                    let num = format!("{:02}", li + 1);
-                    let num_galley = painter.layout_no_wrap(num, mono.clone(), number_color);
-                    paint_galley(painter, slot, x + 7.0, ly, num_galley, number_color);
-                    let galley = layout_ellipsis(
-                        painter,
-                        line_text,
-                        mono.clone(),
-                        code_color,
-                        w - 34.0,
-                    );
-                    paint_galley(painter, slot, x + 25.0, ly, galley, code_color);
-                }
-                if content.is_empty() {
-                    for i in 0..4 {
-                        paint_rect(
-                            painter,
-                            slot,
-                            x + 10.0,
-                            y + 27.0 + i as f32 * 14.0,
-                            (w - 22.0) * (0.72 - i as f32 * 0.10),
-                            4.5,
-                            2.2,
-                            rgba(255, 255, 255, 0.13 * opacity),
-                            Stroke::NONE,
-                        );
-                    }
-                }
-            }
-            TextSubtype::Table => {
-                let bg = mix(base, Color32::from_rgb(14, 15, 20), 0.82);
-                paint_rect(
-                    painter,
-                    slot,
-                    x,
-                    y,
-                    w,
-                    h,
-                    radius,
-                    fade(bg, opacity),
-                    tile_border,
-                );
-                let pad = 9.0_f32;
-                let gap = 4.0_f32;
-                let cw = (w - pad * 2.0 - gap * 2.0) / 3.0;
-                let ch = (h - pad * 2.0 - gap * 2.0) / 3.0;
-                for row_i in 0..3 {
-                    for col_i in 0..3 {
-                        let (fill, stroke) = if row_i == 0 {
-                            (
-                                rgba(base.r(), base.g(), base.b(), (0.46 - col_i as f32 * 0.06) * opacity),
-                                Stroke::new(1.0, rgba(255, 255, 255, 0.10 * opacity)),
-                            )
-                        } else {
-                            let a = if (row_i + col_i) % 2 == 0 { 0.10 } else { 0.06 };
-                            (
-                                rgba(255, 255, 255, a * opacity),
-                                Stroke::new(1.0, rgba(255, 255, 255, 0.06 * opacity)),
-                            )
-                        };
-                        paint_rect(
-                            painter,
-                            slot,
-                            x + pad + col_i as f32 * (cw + gap),
-                            y + pad + row_i as f32 * (ch + gap),
-                            cw,
-                            ch,
-                            4.0,
-                            fill,
-                            stroke,
-                        );
-                    }
-                }
-            }
-            TextSubtype::Rich | TextSubtype::Text => {
-                paint_visual_panel(painter, slot, x, y, w, h, radius, style, base, opacity);
-                let mut start_y = y + 17.0;
-                if subtype == TextSubtype::Rich {
-                    let badges: &[&str] = &["B", "I", "H1"];
-                    let mut bx = x + 9.0;
-                    let badge_y = y + 11.0;
-                    for badge in badges {
-                        let galley = painter.layout_no_wrap(
-                            (*badge).to_string(),
-                            FontId::proportional(8.2),
-                            fade(style.tile_fg(base), opacity),
-                        );
-                        let bw = galley.size().x + 9.0;
-                        paint_rect(
-                            painter,
-                            slot,
-                            bx,
-                            badge_y,
-                            bw,
-                            15.0,
-                            4.0,
-                            fade(base, 0.24 * opacity),
-                            Stroke::new(1.0, fade(base, 0.48 * opacity)),
-                        );
-                        paint_galley_centered(
-                            painter,
-                            slot,
-                            bx + bw * 0.5,
-                            badge_y + 7.5,
-                            galley,
-                            fade(style.tile_fg(base), opacity),
-                            0.0,
-                        );
-                        bx += bw + 5.0;
-                    }
-                    start_y = y + 35.0;
-                }
-                let bars: &[f32] = if subtype == TextSubtype::Rich {
-                    &[0.90, 0.64, 0.76, 0.52, 0.62]
-                } else {
-                    &[0.86, 0.70, 0.78, 0.54, 0.64, 0.42]
-                };
-                let step = if subtype == TextSubtype::Rich { 11.5 } else { 11.8 };
-                for (i, ratio) in bars.iter().enumerate() {
-                    let by = start_y + i as f32 * step;
-                    if by + 4.5 > y + h - 6.0 {
-                        break;
-                    }
-                    let bar_color = if i == 0 {
-                        fade(base, 0.42 * opacity)
-                    } else if style.dark {
-                        rgba(255, 255, 255, 0.15 * opacity)
-                    } else {
-                        rgba(0, 0, 0, 0.12 * opacity)
-                    };
-                    paint_rect(
-                        painter,
-                        slot,
-                        x + 10.0,
-                        by,
-                        (w - 20.0) * ratio,
-                        4.2,
-                        2.1,
-                        bar_color,
-                        Stroke::NONE,
-                    );
-                }
-            }
+            _ => {}
         },
     }
 }
@@ -3377,7 +4052,11 @@ fn fade_rgba(c: Color32, alpha: f32) -> Color32 {
 /// 轮盘整体包络（origin 相对，DIP，side=+1 时扇形朝 +x）：
 /// 覆盖任意滚动相位下所有可见卡条，含入场回弹约 3.6% 的半径超调、
 /// 悬停抬升（2.6/1.6/0.8）与描边、抗锯齿外沿。
+/// 2026-12-26 适配重做：尺寸按类型分档后，包络固定按「最大展开档 + 最大预览档」
+/// 覆盖（中心 |d|≤0.55 过渡带按预览档计，邻卡让位角度全量计入），
+/// 因此滚轮切换 / 切类型 / dwell 预览展开全程区域不变化，不触发 SetWindowRgn。
 fn fan_envelope(count: usize, side: f32) -> Rect {
+    let yield_rad = YIELD_DEG.to_radians();
     let max_d = SHOW_RANGE.min(count as f32 * 0.5);
     let mut min_x = f32::MAX;
     let mut max_x = f32::MIN;
@@ -3393,13 +4072,22 @@ fn fan_envelope(count: usize, side: f32) -> Rect {
         }
         let active = (-(d / 0.56).powi(2)).exp();
         let dark_t = (abs_d / 3.0).clamp(0.0, 1.0);
-        let raw_angle = d.signum() * abs_d.powf(1.03) * PER_ANGLE_DEG.to_radians();
+        let yield_w = (-((abs_d - 1.0_f32) / 0.8).powi(2)).exp() * (abs_d * 1.4).clamp(0.0, 1.0);
+        let raw_angle = d.signum() * abs_d.powf(1.03) * PER_ANGLE_DEG.to_radians()
+            + d.signum() * yield_rad * yield_w;
         let rot = raw_angle * side;
         let start_radius = RADIUS_BASE + abs_d * RADIUS_STEP + active * ACTIVE_LIFT;
         // 0.64 + 0.36 * ease_out_back 峰值（≈1.1）
         let appear_radius = start_radius * 1.036;
-        let width = COMPACT_W - dark_t * 8.0 + active * (ACTIVE_W - COMPACT_W);
-        let height = COMPACT_H + active * (ACTIVE_H - COMPACT_H);
+        // 预览卡只出现在中心；|d|≤0.55 的过渡带按最大预览档计
+        let (width, height) = if abs_d <= 0.55 {
+            (MAX_PREVIEW_W, MAX_PREVIEW_H)
+        } else {
+            (
+                COMPACT_W - dark_t * 8.0 + active * (MAX_EXPANDED_W - COMPACT_W),
+                COMPACT_H + active * (MAX_EXPANDED_H - COMPACT_H),
+            )
+        };
         let along = appear_radius + width * 0.5;
         let (sin, cos) = rot.sin_cos();
         let cx = cos * side * along;
@@ -3477,11 +4165,28 @@ struct FanPanelApp {
     meta_rx: Receiver<(String, FileProbe)>,
     meta_requested: HashSet<String>,
     file_meta: HashMap<String, FileProbe>,
-    thumb_tx: Sender<(String, Result<egui::ColorImage, String>)>,
-    thumb_rx: Receiver<(String, Result<egui::ColorImage, String>)>,
+    thumb_tx: Sender<(String, Result<(egui::ColorImage, Color32), String>)>,
+    thumb_rx: Receiver<(String, Result<(egui::ColorImage, Color32), String>)>,
     thumb_cache: HashMap<String, ThumbState>,
     /// 每张卡片的悬停动画（位置 + 速度）
     hover_anim: HashMap<i64, (f32, f32)>,
+
+    // ── 2026-12-26 适配重做：类型/尺寸分档缓存 + dwell 预览 + 数字直选
+    /// 每行的子类型（fetch 时算好，避免每帧重复解析 JSON 等）
+    subtypes: Vec<TextSubtype>,
+    /// 每行的卡片尺寸分档
+    metrics: Vec<CardMetrics>,
+    /// dwell 预览：上次滚动目标（变化即重置计时）
+    last_seen_target: i64,
+    dwell_started: Instant,
+    preview_anim: f32,
+    preview_vel: f32,
+    /// 正在预览的行索引（收起后对齐当前目标）
+    preview_index: usize,
+    /// 数字直选 1-9 的键状态位（边沿检测）
+    digit_mask: u16,
+    /// JSON 条目的美化文本缓存（按行 id）
+    json_cache: HashMap<i64, String>,
 }
 
 impl FanPanelApp {
@@ -3533,6 +4238,15 @@ impl FanPanelApp {
             thumb_rx,
             thumb_cache: HashMap::new(),
             hover_anim: HashMap::new(),
+            subtypes: Vec::new(),
+            metrics: Vec::new(),
+            last_seen_target: 0,
+            dwell_started: Instant::now(),
+            preview_anim: 0.0,
+            preview_vel: 0.0,
+            preview_index: 0,
+            digit_mask: 0,
+            json_cache: HashMap::new(),
         }
     }
 
@@ -3558,7 +4272,20 @@ impl FanPanelApp {
     fn fetch(&mut self) {
         match fetch_rows(self.port) {
             Ok(rows) => {
+                // 子类型/尺寸分档一次性算好（JSON 解析等重活不进每帧绘制）
+                self.subtypes = rows.iter().map(detect_subtype).collect();
+                self.metrics = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let st = self.subtypes.get(i).copied().unwrap_or(TextSubtype::Text);
+                        card_metrics(r, st)
+                    })
+                    .collect();
                 self.rows = rows;
+                self.preview_index = self
+                    .preview_index
+                    .min(self.rows.len().saturating_sub(1));
                 self.load_error = None;
                 self.loaded = true;
             }
@@ -3577,13 +4304,13 @@ impl FanPanelApp {
         }
         while let Ok((path, result)) = self.thumb_rx.try_recv() {
             match result {
-                Ok(image) => {
+                Ok((image, dom)) => {
                     let tex = ctx.load_texture(
                         format!("zephin_fan_thumb_{}", path),
                         image,
                         TextureOptions::LINEAR,
                     );
-                    self.thumb_cache.insert(path, ThumbState::Ready(tex));
+                    self.thumb_cache.insert(path, ThumbState::Ready(tex, dom));
                 }
                 Err(err) => {
                     self.thumb_cache.insert(path, ThumbState::Failed(err));
@@ -3746,6 +4473,31 @@ impl eframe::App for FanPanelApp {
         }
         self.esc_was_down = esc_down;
 
+        // 数字直选（2026-12-26）：1-9（大键盘/小键盘）选中最近第 N 条，再空格/回车粘贴。
+        // 数字徽章只画在最近 9 条的紧凑条上；轮询 GetAsyncKeyState 做边沿检测，
+        // 不依赖窗口键盘事件（窗口区域收窄后 egui 事件不可靠）。
+        let mut digit_mask = 0_u16;
+        let mut digit_press: Option<usize> = None;
+        for i in 0..9_usize {
+            let main_down = unsafe { (GetAsyncKeyState(0x31 + i as i32) & 0x8000u16 as i16) != 0 };
+            let pad_down = unsafe { (GetAsyncKeyState(0x61 + i as i32) & 0x8000u16 as i16) != 0 };
+            if main_down || pad_down {
+                digit_mask |= 1 << i;
+                if self.digit_mask & (1 << i) == 0 {
+                    digit_press = Some(i);
+                }
+            }
+        }
+        self.digit_mask = digit_mask;
+        if let Some(i) = digit_press {
+            let n = i + 1;
+            if self.rows.len() >= n {
+                self.target = n as i64 - 1;
+                self.play_roll();
+                self.dwell_started = Instant::now();
+            }
+        }
+
         // 指针 / 原点 / 展开方向
         // 用物理光标统一换算坐标：窗口外轮廓收窄到轮盘后，光标在区域外
         // 不会再有 egui 指针事件，只有全屏坐标始终可靠。
@@ -3780,8 +4532,8 @@ impl eframe::App for FanPanelApp {
         let fan_origin = Pos2::new(
             self.origin.x,
             self.origin.y.clamp(
-                full.top() + 170.0_f32.min(full.height() * 0.36),
-                full.bottom() - 170.0_f32.min(full.height() * 0.36),
+                full.top() + 190.0_f32.min(full.height() * 0.36),
+                full.bottom() - 190.0_f32.min(full.height() * 0.36),
             ),
         );
 
@@ -3875,6 +4627,39 @@ impl eframe::App for FanPanelApp {
             ctx.request_repaint();
         }
 
+        // dwell 详情预览（2026-12-26）：滚动目标一变即重置计时；
+        // 停稳超过 DWELL_DELAY_SECS 后选中卡原位放大成大预览（弹簧动画）。
+        let dwell_count = self.rows.len();
+        if self.target != self.last_seen_target {
+            self.last_seen_target = self.target;
+            self.dwell_started = now;
+            if self.preview_anim < 0.02 {
+                self.preview_index = self.target.rem_euclid(dwell_count.max(1) as i64) as usize;
+            }
+        }
+        let dwell_elapsed = now.duration_since(self.dwell_started).as_secs_f64();
+        let preview_target = if !self.rows.is_empty() && dwell_elapsed >= DWELL_DELAY_SECS {
+            1.0
+        } else {
+            0.0
+        };
+        if spring_step(
+            &mut self.preview_anim,
+            &mut self.preview_vel,
+            preview_target,
+            spring_dt,
+        ) {
+            ctx.request_repaint();
+        }
+        if self.preview_anim < 0.015 {
+            self.preview_anim = 0.0;
+            self.preview_vel = 0.0;
+            let want = self.target.rem_euclid(dwell_count.max(1) as i64) as usize;
+            if self.preview_index != want {
+                self.preview_index = want;
+            }
+        }
+
         let open_t = self.opened_at.elapsed().as_secs_f32();
         let appear_raw = (open_t / OPEN_ANIM).clamp(0.0, 1.0);
         let appear = 1.0 - (1.0 - appear_raw).powi(3);
@@ -3884,17 +4669,35 @@ impl eframe::App for FanPanelApp {
 
         // 计算可见槽位：每张卡片按距选中卡的距离错峰弹出
         let count = self.rows.len();
+        let preview_anim = self.preview_anim.clamp(0.0, 1.0);
         let mut slots: Vec<(usize, Slot)> = Vec::new();
         for i in 0..count {
             let delay = wrap_delta(i, self.current, count).abs() * 0.028;
             let local_t = ((open_t - delay) / OPEN_ANIM).clamp(0.0, 1.0);
-            if let Some(slot) = compute_slot(i, count, self.current, fan_origin, self.side, local_t)
+            let m = self.metrics.get(i).copied().unwrap_or(CardMetrics {
+                active_w: ACTIVE_W,
+                active_h: ACTIVE_H,
+                preview_w: MAX_PREVIEW_W,
+                preview_h: MAX_PREVIEW_H,
+            });
+            let pv = if i == self.preview_index { preview_anim } else { 0.0 };
+            if let Some(slot) =
+                compute_slot(i, count, self.current, fan_origin, self.side, local_t, m, pv, preview_anim)
             {
                 slots.push((i, slot));
             }
         }
         slots.sort_by(|a, b| a.1.z.partial_cmp(&b.1.z).unwrap_or(std::cmp::Ordering::Equal));
         self.ensure_visible_assets(&ctx, &slots);
+        // 可见 JSON 条目预热美化文本（一次性，绘制每帧读缓存）
+        for (idx, _) in &slots {
+            if self.subtypes.get(*idx).copied() == Some(TextSubtype::Json) {
+                let row = &self.rows[*idx];
+                if !self.json_cache.contains_key(&row.id) {
+                    self.json_cache.insert(row.id, json_display_text(row));
+                }
+            }
+        }
 
         // 窗口区域 = 轮盘整体包络（量化到物理 24px 网格），区域外不可见且点击穿透。
         // 旧方案是"逐卡多边形、每帧重设"：滚动/跟随时区域逐帧变化，DWM 会拿
@@ -4002,8 +4805,10 @@ impl eframe::App for FanPanelApp {
             full,
             &slots,
             &self.rows,
+            &self.subtypes,
             &self.file_meta,
             &self.thumb_cache,
+            &self.json_cache,
             &style,
             &self.hover_anim,
             self.loaded,
@@ -4058,13 +4863,16 @@ impl eframe::App for FanPanelApp {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn draw_scene(
     painter: &Painter,
     full: Rect,
     slots: &[(usize, Slot)],
     rows: &[ClipRow],
+    subtypes: &[TextSubtype],
     file_meta: &HashMap<String, FileProbe>,
     thumbs: &HashMap<String, ThumbState>,
+    json_cache: &HashMap<i64, String>,
     style: &FanStyle,
     hover_anim: &HashMap<i64, (f32, f32)>,
     loaded: bool,
@@ -4095,7 +4903,7 @@ fn draw_scene(
         if root <= 0.002 {
             continue;
         }
-        let subtype = detect_subtype(row);
+        let subtype = subtypes.get(*idx).copied().unwrap_or(TextSubtype::Text);
         let tint = kind_base_color(row, subtype);
         draw_card_shell(painter, &draw_slot, style, root, hover_t, tint);
         let compact_alpha = (1.0 - slot.active * 2.2).clamp(0.0, 1.0);
@@ -4110,9 +4918,12 @@ fn draw_scene(
                 thumbs,
                 root * compact_alpha,
                 hover_t,
+                // 数字直选角标：最近 9 条按序号标注
+                (*idx < 9).then(|| *idx + 1),
             );
         }
         if expanded_alpha > 0.01 {
+            let json_text = json_cache.get(&row.id).map(String::as_str);
             draw_expanded_content(
                 painter,
                 &draw_slot,
@@ -4121,6 +4932,7 @@ fn draw_scene(
                 style,
                 file_meta,
                 thumbs,
+                json_text,
                 root * expanded_alpha,
             );
         }
@@ -4243,10 +5055,29 @@ mod tests {
         assert!((pos - 5.0).abs() < 0.05);
     }
 
+    fn base_metrics() -> CardMetrics {
+        CardMetrics {
+            active_w: ACTIVE_W,
+            active_h: ACTIVE_H,
+            preview_w: ACTIVE_W,
+            preview_h: ACTIVE_H,
+        }
+    }
+
+    fn max_metrics() -> CardMetrics {
+        CardMetrics {
+            active_w: MAX_EXPANDED_W,
+            active_h: MAX_EXPANDED_H,
+            preview_w: MAX_PREVIEW_W,
+            preview_h: MAX_PREVIEW_H,
+        }
+    }
+
     #[test]
     fn active_slot_is_centered_and_expanded() {
         let origin = Pos2::new(200.0, 300.0);
-        let slot = compute_slot(0, 5, 0.0, origin, 1.0, 1.0).expect("slot");
+        let slot = compute_slot(0, 5, 0.0, origin, 1.0, 1.0, base_metrics(), 0.0, 0.0)
+            .expect("slot");
         assert!(slot.active > 0.99);
         assert!((slot.width - ACTIVE_W).abs() < 0.1);
         assert!((slot.height - ACTIVE_H).abs() < 0.1);
@@ -4258,27 +5089,56 @@ mod tests {
     #[test]
     fn compact_slots_fan_out_and_fade_at_edge() {
         let origin = Pos2::new(200.0, 300.0);
-        let up = compute_slot(4, 7, 0.0, origin, 1.0, 1.0).expect("up slot");
-        let down = compute_slot(1, 7, 0.0, origin, 1.0, 1.0).expect("down slot");
+        let up = compute_slot(4, 7, 0.0, origin, 1.0, 1.0, base_metrics(), 0.0, 0.0)
+            .expect("up slot");
+        let down = compute_slot(1, 7, 0.0, origin, 1.0, 1.0, base_metrics(), 0.0, 0.0)
+            .expect("down slot");
         assert!(up.d < 0.0 && down.d > 0.0);
         assert!(up.rot < 0.0 && down.rot > 0.0);
         assert!(up.center.y < origin.y && down.center.y > origin.y);
         assert!(up.width < ACTIVE_W && up.height < ACTIVE_H);
         assert!(up.edge_fade > 0.0 && up.edge_fade < 1.0);
         // 左侧展开时水平镜像、纵向顺序不变
-        let mirrored = compute_slot(4, 7, 0.0, origin, -1.0, 1.0).expect("mirrored");
+        let mirrored = compute_slot(4, 7, 0.0, origin, -1.0, 1.0, base_metrics(), 0.0, 0.0)
+            .expect("mirrored");
         assert!(mirrored.center.x < origin.x);
         assert!((mirrored.center.y - up.center.y).abs() < 0.01);
         assert!(mirrored.rot > 0.0);
     }
 
+    /// 预览展开：选中卡长到预览档、相邻卡沿角度向外让位、选中卡本身不被推走。
+    #[test]
+    fn preview_state_grows_center_and_yields_neighbors() {
+        let origin = Pos2::new(200.0, 300.0);
+        let m = CardMetrics {
+            active_w: 400.0,
+            active_h: 180.0,
+            preview_w: 430.0,
+            preview_h: 290.0,
+        };
+        let center = compute_slot(0, 5, 0.0, origin, 1.0, 1.0, m, 1.0, 1.0).expect("center");
+        assert!((center.width - 430.0).abs() < 0.1);
+        assert!((center.height - 290.0).abs() < 0.1);
+        assert!(center.rot.abs() < 1e-4);
+        let base_up = compute_slot(4, 5, 0.0, origin, 1.0, 1.0, m, 0.0, 0.0).expect("base up");
+        let yield_up = compute_slot(4, 5, 0.0, origin, 1.0, 1.0, m, 0.0, 1.0).expect("yield up");
+        assert!(yield_up.rot < base_up.rot, "邻卡应沿角度向外让位");
+        assert!((yield_up.width - base_up.width).abs() < 0.1, "邻卡尺寸不该被撑大");
+        // 中间收起时 preview_index 归零后尺寸回到展开档
+        let collapsed = compute_slot(0, 5, 0.0, origin, 1.0, 1.0, m, 0.0, 0.0).expect("collapsed");
+        assert!((collapsed.width - 400.0).abs() < 0.1);
+    }
+
     #[test]
     fn fan_envelope_covers_every_slot_in_any_scroll_phase() {
+        // 最坏情况：所有卡按最大档尺寸 + 预览/让位全量生效（真实绘制是其子集）
         for count in [3usize, 7, 10] {
             let env = fan_envelope(count, 1.0);
             for cur in [0.0_f32, 1.0, 2.37, -1.63, 4.5] {
                 for i in 0..count {
-                    let Some(slot) = compute_slot(i, count, cur, Pos2::ZERO, 1.0, 1.0) else {
+                    let Some(slot) =
+                        compute_slot(i, count, cur, Pos2::ZERO, 1.0, 1.0, max_metrics(), 1.0, 1.0)
+                    else {
                         continue;
                     };
                     // 含悬停抬升后的外沿（draw_scene 的 lift 最大 2.6/1.6/0.8）
@@ -4295,11 +5155,54 @@ mod tests {
         }
         // 左侧展开同样被覆盖
         let env_l = fan_envelope(10, -1.0);
-        let slot = compute_slot(2, 10, 1.0, Pos2::ZERO, -1.0, 1.0).expect("slot");
+        let slot = compute_slot(2, 10, 1.0, Pos2::ZERO, -1.0, 1.0, max_metrics(), 1.0, 1.0)
+            .expect("slot");
         assert!(env_l.contains_rect(Rect::from_center_size(
             slot.center,
             Vec2::new(slot.width + 4.0, slot.height + 4.0)
         )));
+    }
+
+    /// 类型/宽高比分档都不超过包络用的最大档。
+    #[test]
+    fn card_metrics_stay_within_envelope_max() {
+        let aspects = [0.3_f32, 0.7, 1.0, 1.6, 3.5];
+        for aspect in aspects {
+            let mut row = sample_row(ContentKind::Image, "");
+            row.image_w = (aspect * 1000.0) as i64;
+            row.image_h = 1000;
+            let m = card_metrics(&row, TextSubtype::Text);
+            assert!(m.active_w <= MAX_EXPANDED_W + 0.1 && m.active_h <= MAX_EXPANDED_H + 0.1);
+            assert!(m.preview_w <= MAX_PREVIEW_W + 0.1 && m.preview_h <= MAX_PREVIEW_H + 0.1);
+        }
+        for kind in [ContentKind::File, ContentKind::RichText, ContentKind::Text] {
+            for st in [
+                TextSubtype::Text,
+                TextSubtype::Code,
+                TextSubtype::Json,
+                TextSubtype::Table,
+                TextSubtype::Markdown,
+                TextSubtype::Link,
+                TextSubtype::Color,
+            ] {
+                let m = card_metrics(&sample_row(kind, "x"), st);
+                assert!(m.active_w <= MAX_EXPANDED_W + 0.1 && m.active_h <= MAX_EXPANDED_H + 0.1);
+                assert!(m.preview_w <= MAX_PREVIEW_W + 0.1 && m.preview_h <= MAX_PREVIEW_H + 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn contain_box_is_aspect_true_and_centered() {
+        let (x, y, w, h) = contain_box(0.0, 0.0, 100.0, 50.0, 200.0, 100.0);
+        assert!((x - 0.0).abs() < 1e-4 && (y - 0.0).abs() < 1e-4);
+        assert!((w - 100.0).abs() < 1e-4 && (h - 50.0).abs() < 1e-4);
+        // 宽图在竖盒里等比：宽贴满、高按比例并垂直居中
+        let (x, y, w, h) = contain_box(0.0, 0.0, 100.0, 50.0, 400.0, 100.0);
+        assert!((w - 100.0).abs() < 1e-4);
+        assert!((h - 25.0).abs() < 1e-4);
+        assert!((y - 12.5).abs() < 1e-4);
+        assert!((x - 0.0).abs() < 1e-4);
     }
 
     #[test]
@@ -4315,6 +5218,12 @@ mod tests {
             ("a,b,c\n1,2,3\n4,5,6", TextSubtype::Table),
             ("fn main() {\n    let x = 1;\n}", TextSubtype::Code),
             ("普通文本内容", TextSubtype::Text),
+            ("{\n  \"name\": \"zephin\",\n  \"age\": 3\n}", TextSubtype::Json),
+            ("{\"k\": 1, \"v\": [1, 2, 3]}", TextSubtype::Json),
+            ("{invalid json}", TextSubtype::Code),
+            ("# 标题\n\n- 列表项一\n- 列表项二", TextSubtype::Markdown),
+            ("```rust\nfn a() {}\n```", TextSubtype::Markdown),
+            ("今天天气不错\n我们出去玩\n挺好的\n心情愉快", TextSubtype::Text),
         ];
         for (text, expected) in cases {
             let row = sample_row(ContentKind::Text, text);
@@ -4322,6 +5231,86 @@ mod tests {
         }
         let rich = sample_row(ContentKind::RichText, "hello");
         assert_eq!(detect_subtype(&rich), TextSubtype::Rich);
+    }
+
+    /// 代码判定评分制的负例：散文里带一个 return / => 不该被当成代码。
+    #[test]
+    fn code_detection_resists_prose() {
+        assert!(!looks_like_code("请把状态 return 回去就好\n然后我们再看看\n别的都没问题"));
+        assert!(!looks_like_code("他说 => 这个写法很怪\n不过也还行\n先记下来"));
+        assert!(looks_like_code("printf(\"%d\\n\", x);"));
+        assert!(looks_like_code("{not json}"));
+        assert!(looks_like_code("if (a == b) {\n    return c;\n}\nprocess();"));
+    }
+
+    #[test]
+    fn json_helpers_parse_and_pretty() {
+        assert!(json_parse_ok("{\"a\": 1}"));
+        assert!(json_parse_ok("[1, 2, 3]"));
+        assert!(!json_parse_ok("{oops}"));
+        assert!(!json_parse_ok("plain text"));
+        let mut row = sample_row(ContentKind::Text, "{\"b\":1,\"a\":{\"c\":[1,2]}}");
+        row.id = 7;
+        let pretty = json_display_text(&row);
+        assert!(pretty.contains('\n'));
+        assert!(pretty.contains("  \"a\""));
+    }
+
+    #[test]
+    fn guess_syntax_maps_common_cues() {
+        assert_eq!(guess_syntax_name("fn main() { let x = 1; }"), "Rust");
+        assert_eq!(
+            guess_syntax_name("const x = () => { return 1; };"),
+            "JavaScript"
+        );
+        assert_eq!(guess_syntax_name("#include <stdio.h>\nint main() {}"), "C++");
+        assert_eq!(
+            guess_syntax_name("SELECT id, name FROM users WHERE id = 1;"),
+            "SQL"
+        );
+        assert_eq!(guess_syntax_name("只是普通的一句话"), "Plain Text");
+    }
+
+    /// 文件类型识别清单回归（2026-12-26：曾只启用 png 解码器，jpg 文件被当普通文件徽章）。
+    #[test]
+    fn file_type_lists_cover_common_formats() {
+        for ext in [
+            "PNG", "JPG", "JPEG", "JFIF", "JPE", "GIF", "BMP", "WEBP", "TIF", "TIFF", "ICO",
+        ] {
+            assert!(is_image_ext(ext), "is_image_ext 缺 {ext}");
+        }
+        // image crate 解不了的格式不进缩略图请求清单（必然白读一次文件再失败）
+        for ext in ["SVG", "AVIF", "HEIC", "HEIF", "EXE"] {
+            assert!(!is_image_ext(ext), "is_image_ext 不该请求 {ext} 的缩略图");
+        }
+        // 展示样式仍要把它们认成图片（SVG 走 DESIGN 组）
+        for ext in ["JPG", "JFIF", "TIF", "AVIF", "HEIC", "HEIF", "QOI"] {
+            assert!(
+                matches!(file_badge_meta(ext), ("IMAGE", _)),
+                "file_badge_meta 缺 {ext}"
+            );
+            assert!(
+                ext_color(ext) != Color32::from_rgb(126, 138, 158),
+                "ext_color 缺 {ext}"
+            );
+        }
+        assert!(matches!(file_badge_meta("SVG"), ("DESIGN", _)));
+        for ext in ["MP4", "MPG", "MPEG", "3GP", "MKV", "WEBM"] {
+            assert!(is_video_ext(ext), "is_video_ext 缺 {ext}");
+        }
+    }
+
+    /// jpeg 解码能力守卫：本测试依赖 Cargo.toml 显式启用 image 的 jpeg 特性，
+    /// 谁把它删掉这条就编译/运行失败（2026-12-26 jpg 缩略图事故的防回归线）。
+    #[test]
+    fn jpeg_decode_capability_is_enabled() {
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Jpeg)
+            .expect("jpeg 编码器可用");
+        let decoded = image::load_from_memory(buf.get_ref()).expect("按内容解码 jpeg");
+        assert_eq!((decoded.width(), decoded.height()), (4, 4));
     }
 
     #[test]

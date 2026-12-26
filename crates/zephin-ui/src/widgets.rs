@@ -1753,6 +1753,118 @@ pub fn bell_toggle(
     response
 }
 
+/// 侧边栏标题旁的紧凑通知铃铛：仅作为 Zephin tool 本体的「软件更新通知」入口。
+pub struct CompactBellToggle<'a> {
+    id_salt: &'a str,
+    badge: u32,
+    tooltip: &'a str,
+}
+
+impl<'a> CompactBellToggle<'a> {
+    pub fn new(id_salt: &'a str, badge: u32) -> Self {
+        Self {
+            id_salt,
+            badge,
+            tooltip: "软件更新通知",
+        }
+    }
+
+    pub fn tooltip(mut self, tooltip: &'a str) -> Self {
+        self.tooltip = tooltip;
+        self
+    }
+}
+
+impl Widget for CompactBellToggle<'_> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let dark = ui.visuals().dark_mode;
+        let pal = palette(dark);
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), Sense::click());
+        let response = response
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(self.tooltip);
+        let id = Id::unique(("zephin_compact_bell", self.id_salt));
+        let now = ui.input(|i| i.time);
+        let mut anim_start = ui
+            .memory(|m| m.data.get_temp::<f64>(id))
+            .unwrap_or(now - 10.0);
+        if response.clicked() {
+            anim_start = now;
+            ui.memory_mut(|m| m.data.insert_temp(id, anim_start));
+        }
+        let elapsed = now - anim_start;
+        let angle = if (0.0..1.0).contains(&elapsed) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+            piecewise(
+                elapsed,
+                &[
+                    (0.0, 0.0),
+                    (0.14, 0.0),
+                    (0.28, 16.0),
+                    (0.42, -13.0),
+                    (0.56, 9.0),
+                    (0.70, -5.0),
+                    (0.84, 2.0),
+                    (1.0, 0.0),
+                ],
+            )
+            .to_radians()
+        } else {
+            0.0
+        };
+        let hovered = response.hovered();
+        if hovered {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(8), pal.card_hover);
+        }
+        let unit = 0.84;
+        let icon_origin = rect.center() - egui::vec2(12.0 * unit, 13.4 * unit);
+        let pivot = icon_origin + egui::vec2(12.0 * unit, 2.8 * unit);
+        bell_shape(
+            ui.painter(),
+            icon_origin,
+            unit,
+            pivot,
+            angle,
+            if hovered { pal.text } else { pal.muted },
+        );
+        if self.badge > 0 {
+            let badge_center = Pos2::new(rect.right() - 4.0, rect.top() + 5.0);
+            let r = if self.badge >= 10 { 8.0 } else { 6.5 };
+            let (badge_outer, badge_inner, badge_text) = if dark {
+                (
+                    Color32::from_rgb(20, 20, 20),
+                    Color32::from_rgb(250, 250, 250),
+                    Color32::from_rgb(17, 17, 17),
+                )
+            } else {
+                (
+                    Color32::from_rgb(250, 252, 255),
+                    Color32::from_rgb(0, 120, 212),
+                    Color32::WHITE,
+                )
+            };
+            let p = ui.painter();
+            p.circle_filled(badge_center, r + 2.0, badge_outer);
+            p.circle_filled(badge_center, r, badge_inner);
+            let text = if self.badge > 99 {
+                "99+".to_string()
+            } else {
+                self.badge.to_string()
+            };
+            p.text(
+                badge_center,
+                egui::Align2::CENTER_CENTER,
+                text,
+                FontId::new(if self.badge > 9 { 8.5 } else { 10.0 }, FontFamily::Proportional),
+                badge_text,
+            );
+        }
+        response
+    }
+}
+
 // ───────────────────────────── Hotkey Recorder（DawnUI · 快捷键录制）
 
 fn is_modifier_key(key: egui::Key) -> bool {

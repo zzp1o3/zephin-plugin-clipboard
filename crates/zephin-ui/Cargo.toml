@@ -9,5 +9,5 @@ egui = "0.38.1"
 image = { version = "0.25.10", features = ["png"] }
 resvg = { version = "0.50", default-features = false }
 tracing = "0.1.45"
-zephin-core = { version = "0.1.0", path = "../zephin-core" }
+zephin-core = { version = "0.2.0", path = "../zephin-core" }
 windows = { version = "0.101.0", features = ["Win32_Globalization", "Win32_Foundation"] }

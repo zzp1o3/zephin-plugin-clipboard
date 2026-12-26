@@ -247,16 +247,44 @@ pub fn module_short(id: &str) -> &'static str {
     }
 }
 
-/// 界面字体：霞鹜臻楷 GB（用户指定路径）；宿主与插件窗口共用。
-pub const CUSTOM_FONT_PATH: &str =
-    r"C:/Users/zzp/data/字体/LXGW ZhenKai _霞鹜臻楷/LXGWZhenKaiGB-Regular.ttf";
+/// 界面字体候选路径：优先环境变量，其次本地配置目录与用户目录（不把个人用户名写进源码）。
+fn custom_font_candidates() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Some(path) = std::env::var_os("ZEPHIN_FONT_PATH") {
+        if !path.is_empty() {
+            out.push(std::path::PathBuf::from(path));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        out.push(
+            std::path::PathBuf::from(local)
+                .join("ZephinTool")
+                .join("fonts")
+                .join("LXGWZhenKaiGB-Regular.ttf"),
+        );
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        out.push(
+            std::path::PathBuf::from(profile)
+                .join("data")
+                .join("字体")
+                .join("LXGW ZhenKai _霞鹜臻楷")
+                .join("LXGWZhenKaiGB-Regular.ttf"),
+        );
+    }
+    out
+}
 
 /// 安装自定义界面字体；读取失败时保留 egui 原有字体（含 system_fonts 回退）。
 pub fn install_fonts(ctx: &Context) {
-    let bytes = match std::fs::read(CUSTOM_FONT_PATH) {
+    let Some(font_path) = custom_font_candidates().into_iter().find(|p| p.is_file()) else {
+        tracing::warn!("未找到自定义界面字体 LXGWZhenKaiGB-Regular.ttf，使用系统默认字体");
+        return;
+    };
+    let bytes = match std::fs::read(&font_path) {
         Ok(b) => b,
         Err(err) => {
-            tracing::warn!("加载界面字体失败 {CUSTOM_FONT_PATH}: {err}");
+            tracing::warn!("加载界面字体失败 {}: {err}", font_path.display());
             return;
         }
     };
@@ -277,5 +305,5 @@ pub fn install_fonts(ctx: &Context) {
         .or_default()
         .push(family);
     ctx.set_fonts(fonts);
-    tracing::info!("已加载界面字体: {CUSTOM_FONT_PATH}");
+    tracing::info!("已加载界面字体: {}", font_path.display());
 }

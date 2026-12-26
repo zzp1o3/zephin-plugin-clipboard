@@ -3,7 +3,7 @@
   "id": "com.zephin.clipboard",
   "name": "剪贴板",
   "description": "剪贴板历史与快速取用：文本 / 图片 / 文件记录，热键面板与空格粘贴，支持合并粘贴、贴图、OCR 与音效。",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "min_host_version": "0.1.0",
   "author": {
     "name": "Zephin",

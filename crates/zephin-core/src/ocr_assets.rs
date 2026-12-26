@@ -201,6 +201,53 @@ pub fn ensure_worker<F: FnMut(&str, u64, u64)>(
     Ok(dest)
 }
 
+/// 强制校验共享目录中的 OCR worker：缺失或大小/SHA-256 不匹配时下载并校验后原子落盘。
+/// 与 `ensure_worker` 不同，不会因为旧插件目录或环境变量里有 worker 就短路。
+pub fn ensure_worker_verified<F: FnMut(&str, u64, u64)>(
+    shared_dir: &Path,
+    mut progress: F,
+) -> Result<PathBuf, String> {
+    let dest = worker_dir(shared_dir).join(OCR_WORKER_FILE_NAME);
+    if file_matches_expected(&dest, OCR_WORKER_SIZE, OCR_WORKER_SHA256) {
+        progress(OCR_WORKER_FILE_NAME, OCR_WORKER_SIZE, OCR_WORKER_SIZE);
+        return Ok(dest);
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "无效的 OCR worker 路径".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建 OCR worker 目录失败：{e}"))?;
+    let _guard = NamedMutex::acquire(OCR_WORKER_LOCK, 300_000);
+    if _guard.is_none() {
+        eprintln!("获取 OCR worker 下载锁超时，继续使用唯一临时文件下载");
+    }
+    if file_matches_expected(&dest, OCR_WORKER_SIZE, OCR_WORKER_SHA256) {
+        progress(OCR_WORKER_FILE_NAME, OCR_WORKER_SIZE, OCR_WORKER_SIZE);
+        return Ok(dest);
+    }
+    let stage = format!("下载 {OCR_WORKER_FILE_NAME}");
+    progress(&stage, 0, OCR_WORKER_SIZE);
+    let (temp_path, _) = download_to_temp(
+        OCR_WORKER_URL,
+        &dest,
+        |done, total| {
+            let total = if total > 0 { total } else { OCR_WORKER_SIZE };
+            progress(&stage, done.min(total), total);
+        },
+        60_000,
+        OCR_WORKER_SIZE,
+    )?;
+    commit_verified_file(
+        &temp_path,
+        &dest,
+        OCR_WORKER_FILE_NAME,
+        OCR_WORKER_SIZE,
+        OCR_WORKER_SHA256,
+    )?;
+    let done_stage = format!("已校验 {OCR_WORKER_FILE_NAME}");
+    progress(&done_stage, OCR_WORKER_SIZE, OCR_WORKER_SIZE);
+    Ok(dest)
+}
+
 /// 给定模型目录推导三个文件路径。
 fn paths_in_dir(dir: &Path, preset: &str) -> ModelPaths {
     let files = model_files(preset);
@@ -509,7 +556,7 @@ impl Sha256 {
     }
 }
 
-fn sha256_file(path: &Path) -> std::io::Result<String> {
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -767,7 +814,7 @@ fn query_content_length(request: *mut c_void) -> u64 {
 
 /// 下载 URL 到 `dest_hint` 同目录的唯一临时文件（`<文件名>.<pid-nanos-seq>.part`）。
 /// 支持 HTTPS、自动代理、重定向、超时；超过 `max_size` 立即中止。
-fn download_to_temp<F: FnMut(u64, u64)>(
+pub fn download_to_temp<F: FnMut(u64, u64)>(
     url: &str,
     dest_hint: &Path,
     mut progress: F,
@@ -976,6 +1023,123 @@ pub fn ensure_model<F: FnMut(&str, u64, u64)>(
         progress(&format!("已校验 {}", file.name), file.size, file.size);
     }
     Ok(paths)
+}
+
+/// 强制校验共享目录中的 OCR 模型文件：逐个检查大小 + SHA-256，不匹配/缺失则重新下载并原子落盘。
+/// 与 `ensure_model` 不同，不会因为共享或旧目录里“存在文件”就直接返回。
+pub fn ensure_model_verified<F: FnMut(&str, u64, u64)>(
+    shared_dir: &Path,
+    _legacy_data_dir: Option<&Path>,
+    preset: &str,
+    mut progress: F,
+) -> Result<ModelPaths, String> {
+    let dir = model_dir(shared_dir, preset);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建模型目录失败：{e}"))?;
+    // 同一 preset 的并发下载串行化
+    let lock_name = format!("Local\\ZephinOcrModelLock_{}", preset_key(preset));
+    let _guard = NamedMutex::acquire(&lock_name, 300_000);
+    if _guard.is_none() {
+        eprintln!("获取 OCR 模型下载锁超时，继续使用唯一临时文件下载");
+    }
+    let paths = paths_in_dir(&dir, preset);
+    for file in model_files(preset) {
+        let dest = paths.dir.join(file.name);
+        if file_matches(&dest, file) {
+            progress(file.name, file.size, file.size);
+            continue;
+        }
+        progress(&format!("下载 {}", file.name), 0, file.size);
+        let (temp_path, _) = download_to_temp(
+            file.url,
+            &dest,
+            |done, total| {
+                let total = if total > 0 { total } else { file.size };
+                progress(&format!("下载 {}", file.name), done.min(total), total);
+            },
+            60_000,
+            file.size,
+        )?;
+        commit_verified_temp(&temp_path, &dest, file)?;
+        progress(&format!("已校验 {}", file.name), file.size, file.size);
+    }
+    Ok(paths)
+}
+
+/// 探测 URL 下载速度（字节/秒）：发送带 `Range` 的 GET，最多读取 `probe_bytes` 字节并计时。
+/// 服务器忽略 Range 返回 200 时也读够即中止；一直无数据/超时返回错误，有部分字节但超时按已读字节估算。
+pub fn probe_url_speed(url: &str, probe_bytes: u64, timeout_ms: u32) -> Result<f64, String> {
+    if probe_bytes == 0 {
+        return Err("探测字节数必须大于 0".into());
+    }
+    let parsed = parse_url(url)?;
+    let timeout_ms = timeout_ms.max(1);
+    let mut handles = Handles {
+        session: open_session("ZephinCore/0.1", timeout_ms)?,
+        connect: None,
+        request: None,
+    };
+    let request = open_request(&mut handles, "GET", &parsed, timeout_ms)?;
+    // 请求头不要带结尾 NUL，否则 WinHttpSendRequest 会报 0x80070057
+    let range_header = format!(
+        "User-Agent: ZephinCore/0.1\r\nAccept: */*\r\nRange: bytes=0-{}\r\n",
+        probe_bytes.saturating_sub(1)
+    );
+    let header_w: Vec<u16> = range_header.encode_utf16().collect();
+    let start = std::time::Instant::now();
+    let deadline = start + Duration::from_millis(timeout_ms as u64);
+    unsafe {
+        WinHttpSendRequest(request, Some(&header_w), None, 0, 0, 0)
+            .map_err(|_| last_err("发送测速请求失败"))?;
+        WinHttpReceiveResponse(request, std::ptr::null_mut())
+            .map_err(|_| last_err("接收测速响应失败"))?;
+    }
+    let status = query_status(request)?;
+    if status != 200 && status != 206 {
+        return Err(format!("测速失败：HTTP {status}"));
+    }
+    let mut buf = [0u8; 16 * 1024];
+    let mut read_total: u64 = 0;
+    let mut last_error: Option<String> = None;
+    while read_total < probe_bytes {
+        if std::time::Instant::now() >= deadline {
+            last_error = Some("测速超时".to_string());
+            break;
+        }
+        let mut available: u32 = 0;
+        if unsafe { WinHttpQueryDataAvailable(request, &mut available) }.is_err() {
+            last_error = Some(last_err("读取测速数据失败"));
+            break;
+        }
+        if available == 0 {
+            break;
+        }
+        let remaining = (probe_bytes - read_total).min(u32::MAX as u64) as u32;
+        let want = available.min(buf.len() as u32).min(remaining);
+        let mut read: u32 = 0;
+        if unsafe {
+            WinHttpReadData(
+                request,
+                buf.as_mut_ptr() as *mut c_void,
+                want,
+                &mut read,
+            )
+        }
+        .is_err()
+        {
+            last_error = Some(last_err("读取测速数据失败"));
+            break;
+        }
+        if read == 0 {
+            break;
+        }
+        read_total += read as u64;
+    }
+    if read_total == 0 {
+        return Err(last_error.unwrap_or_else(|| "测速未收到任何数据".to_string()));
+    }
+    // 有部分数据时（即便中途超时/出错）也按已读字节/已耗时估算速度，便于比较慢源
+    let elapsed = start.elapsed().as_secs_f64().max(0.000_001);
+    Ok(read_total as f64 / elapsed)
 }
 
 #[cfg(test)]
@@ -1260,5 +1424,34 @@ mod tests {
         assert!(!temp.exists());
         assert!(file_matches_expected(&dest, 3, good_sha));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ensure_model_verified_errors_without_network_when_dir_blocked() {
+        // 用普通文件占住 shared_dir 路径，让创建目录失败；不触发任何网络请求
+        let root = temp_dir("verified-model-err");
+        let shared_file = root.join("blocked");
+        std::fs::write(&shared_file, b"x").unwrap();
+        let err = ensure_model_verified(&shared_file, None, "tiny", |_, _, _| {}).unwrap_err();
+        assert!(err.contains("创建模型目录失败"), "实际错误：{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ensure_worker_verified_errors_without_network_when_dir_blocked() {
+        // 共享目录被普通文件占用：不会去查环境变量/legacy，也不会发起网络请求
+        let root = temp_dir("verified-worker-err");
+        let shared_file = root.join("blocked");
+        std::fs::write(&shared_file, b"x").unwrap();
+        let err = ensure_worker_verified(&shared_file, |_, _, _| {}).unwrap_err();
+        assert!(err.contains("创建 OCR worker 目录失败"), "实际错误：{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn probe_url_speed_validates_input_without_network() {
+        // 0 字节与非法协议都在建连前失败，不访问网络
+        assert!(probe_url_speed("https://example.invalid/x", 0, 1000).is_err());
+        assert!(probe_url_speed("ftp://example.invalid/x", 1024, 1000).is_err());
     }
 }

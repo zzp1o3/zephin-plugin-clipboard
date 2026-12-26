@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use egui::{Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Pos2, Rect, Sense};
 
 use crate::theme::{module_short, palette};
+use crate::widgets::CompactBellToggle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -137,7 +138,7 @@ impl Page {
             Page::PowerRename => "资源管理器右键菜单中的批量重命名（支持正则）。",
             Page::Peek => "选中文件后按快捷键快速预览。",
             Page::CmdNotFound => "PowerShell 命令未找到时提示 winget 搜索。",
-            Page::PluginMarket => "浏览、安装、更新、启停与卸载插件；支持内置精选、URL 与社区索引。",
+            Page::PluginMarket => "浏览、安装、更新、启停与卸载插件；管理共享组件；支持 URL 与社区索引。",
             Page::Plugin(_) => "插件提供的设置页。",
         }
     }
@@ -361,20 +362,22 @@ fn paint_page_icon_in(
     }
 }
 
-/// 侧边栏顶部：品牌图标 + 标题 + 收起/展开按钮（按钮图标镜像侧边栏状态）。
-/// 返回是否点击了收起/展开按钮。
+/// 侧边栏顶部：品牌图标 + 标题 + 软件更新通知铃铛 + 收起/展开按钮（按钮图标镜像侧边栏状态）。
+/// 返回 `(是否点击了收起/展开按钮, 是否点击了软件更新通知铃铛)`。
 pub fn draw_sidebar_header(
     ui: &mut egui::Ui,
     state: &mut SidebarState,
     open_t: f32,
     version: &str,
-) -> bool {
+    update_badge: u32,
+) -> (bool, bool) {
     let pal = palette(ui.visuals().dark_mode);
     let expand = open_t.clamp(0.0, 1.0);
     let rail = 1.0 - expand;
     let text_alpha = ((expand - 0.35) / 0.65).clamp(0.0, 1.0);
     let avail = ui.available_width();
-    let header_h = 40.0 + 34.0 * rail;
+    // 收起时在图标/铃铛/展开按钮之间纵向排布，展开时回到标题行。
+    let header_h = 40.0 + 72.0 * rail;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(avail, header_h), Sense::hover());
 
     let icon = crate::icons::app_icon(ui.ctx());
@@ -407,9 +410,20 @@ pub fn draw_sidebar_header(
         );
     }
 
+    // 软件更新通知铃铛：展开时在标题右侧、收起时在图标下方。
+    let bell_center = Pos2::new(
+        rect.center().x + ((rect.right() - 54.0) - rect.center().x) * expand,
+        rect.top() + 20.0 + 34.0 * rail,
+    );
+    let bell_rect = Rect::from_center_size(bell_center, egui::vec2(30.0, 28.0));
+    let bell_resp = ui.put(
+        bell_rect,
+        CompactBellToggle::new("sidebar_update_bell", update_badge),
+    );
+
     let btn_center = Pos2::new(
         rect.right() - 15.0 + (rect.center().x - (rect.right() - 15.0)) * rail,
-        rect.top() + 20.0 + 34.0 * rail,
+        rect.top() + 20.0 + 72.0 * rail,
     );
     let btn_rect = Rect::from_center_size(btn_center, egui::vec2(30.0, 28.0));
     let resp = ui
@@ -444,12 +458,13 @@ pub fn draw_sidebar_header(
     ui.painter()
         .rect_filled(bar, CornerRadius::same(1), pal.muted);
 
-    if resp.clicked() {
+    let toggle_clicked = if resp.clicked() {
         state.collapsed = !state.collapsed;
         true
     } else {
         false
-    }
+    };
+    (toggle_clicked, bell_resp.clicked())
 }
 
 fn nav_lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
