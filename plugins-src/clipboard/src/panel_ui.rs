@@ -1282,8 +1282,16 @@ fn draw_history_row(
     } else {
         None
     };
-    // 文件条目：打开文件所在文件夹（explorer /select 定位首个文件）
-    let open_folder_rect = if data.kind == ContentKind::File && !data.paths.is_empty() {
+    // 文件条目 / 已落盘的图片条目：打开所在文件夹（explorer /select 定位）
+    let can_reveal = match data.kind {
+        ContentKind::File => !data.paths.is_empty(),
+        ContentKind::Image => data
+            .image_path
+            .as_ref()
+            .is_some_and(|p| std::path::Path::new(p).exists()),
+        _ => false,
+    };
+    let open_folder_rect = if can_reveal {
         let r = Rect::from_min_size(Pos2::new(x - 64.0, y), Vec2::new(64.0, btn_h));
         x -= 64.0 + gap;
         Some(r)
@@ -1521,7 +1529,11 @@ fn draw_history_row(
             Color32::from_rgb(80, 148, 214),
             egui::Id::unique(("clip_hist_open", data.id)),
         )
-        .on_hover_text("打开文件所在文件夹并定位")
+        .on_hover_text(if data.kind == ContentKind::Image {
+            "打开图片所在文件夹并定位"
+        } else {
+            "打开文件所在文件夹并定位"
+        })
     });
     let ocr = ocr_rect.map(|r| {
         draw_small_button(

@@ -3,13 +3,15 @@
 共享 OCR worker 不再打进插件包，由宿主共享运行时（shared/runtimes/ocr-worker）
 按需下载，旧的同目录 ocr-worker.exe 仍可被兼容读取。
 """
+import json
 import pathlib
 import zipfile
 
 root = pathlib.Path(__file__).resolve().parent
 repo = root.parent.parent
 exe = repo / "target" / "release" / "zephin-plugin-clipboard.exe"
-out = repo / "assets" / "plugins" / "clipboard-0.1.4.zip"
+version = json.loads((root / "package" / "zephin-plugin.json").read_text(encoding="utf-8"))["version"]
+out = repo / "assets" / "plugins" / f"clipboard-{version}.zip"
 if not exe.is_file():
     raise SystemExit(f"缺少插件可执行文件：{exe}（先运行 cargo build --release -p zephin-plugin-clipboard）")
 out.parent.mkdir(parents=True, exist_ok=True)

@@ -770,9 +770,22 @@ fn do_merge_copy(
     Ok(())
 }
 
-/// 打开文件所在文件夹并定位（explorer /select，取第一个存在的文件）。
+/// 打开所在文件夹并定位（explorer /select）：
+/// 文件条目取第一个存在的文件；图片条目定位其落盘的 PNG 文件。
 fn do_reveal(store: &Arc<Store>, id: i64) -> Result<(), String> {
     let item = store.get_item(id)?.ok_or("条目不存在")?;
+    if item.kind == ContentKind::Image {
+        let Some(path) = store.image_path(&item.image_id) else {
+            return Err("图片文件不存在".into());
+        };
+        let status = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+        return match status {
+            Ok(_) => Ok(()),
+            Err(err) => Err(format!("打开文件夹失败: {err}")),
+        };
+    }
     let paths: Vec<String> = serde_json::from_str(&item.text).unwrap_or_default();
     for raw in &paths {
         let path = std::path::Path::new(raw);

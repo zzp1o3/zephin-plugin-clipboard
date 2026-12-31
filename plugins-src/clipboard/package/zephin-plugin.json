@@ -3,7 +3,7 @@
   "id": "com.zephin.clipboard",
   "name": "剪贴板",
   "description": "剪贴板历史与快速取用：文本 / 图片 / 文件记录，热键面板与空格粘贴，支持合并粘贴、贴图、OCR 与音效。",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "min_host_version": "0.1.0",
   "author": {
     "name": "Zephin",
@@ -26,13 +26,27 @@
     "process.exec"
   ],
   "requires": [
-
-    {"kind": "shared_asset", "id": "ocr-models-ppocrv6", "optional": true, "reason": "本地 OCR 模型"},
-    {"kind": "runtime", "id": "ocr-worker", "optional": true, "reason": "本地 OCR 引擎"}
+    {
+      "kind": "shared_asset",
+      "id": "ocr-models-ppocrv6",
+      "optional": true,
+      "reason": "本地 OCR 模型"
+    },
+    {
+      "kind": "runtime",
+      "id": "ocr-worker",
+      "optional": true,
+      "reason": "本地 OCR 引擎"
+    }
   ],
   "contributes": {
     "quick_access": [
-      {"id": "clipboard", "title": "剪贴板", "icon": "clipboard", "command": "open_panel"}
+      {
+        "id": "clipboard",
+        "title": "剪贴板",
+        "icon": "clipboard",
+        "command": "open_panel"
+      }
     ],
     "pages": [
       {
